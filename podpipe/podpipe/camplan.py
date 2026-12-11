@@ -1,4 +1,6 @@
-"""Stage `camplan`: automatic 3-cam switching for the body.
+"""Stage `camplan`: automatic multicam switching for the body (3 cams: guest, host, wide; also 2 cams: guest + host
+without a wide, or wide + one close-up; 1 cam = one shot). Any frame rate: speaker energy is measured on the exact
+video-frame grid (29.97/23.976 fps included, no drift). body.in_word_s missing -> derived from the transcript.
 Energy-based speaker state on the ISO channels at 1 frame (40 ms) with a gain-independent boundary (tau),
 Schmitt hysteresis + hold time against bleed, backchannel merge, anticipatory handoff cuts at the end of the
 previous speaker's last word (transcript words), wide cutaways on long monologues / crosstalk, min shot length,
@@ -6,7 +8,8 @@ shot split at every per-camera offset step. Output: camplan.json (EDL) + edl_bod
 from __future__ import annotations
 import csv, math
 import numpy as np
-from .common import (Config, run_stage, log, tc, load_result, ensure_cache, load_f32, frame_db, speaker_split, active_gate, CACHE_SR)
+from .common import (Config, run_stage, log, tc, load_result, ensure_cache, load_f32, frame_db, frame_db_fps, speaker_split,
+                     active_gate, CACHE_SR)
 from .offsets import off_at
 
 
@@ -75,17 +78,43 @@ def merge_short(segs, min_s):
     return segs
 
 
+def auto_body_in(T, win_s=60.0, min_cover=0.5):
+    """First word of the first segment that starts sustained conversation (>= min_cover speech in the next win_s)."""
+    segs = sorted((s for s in T if s.get("words") or s.get("text")), key=lambda s: s["start"])
+    for i, s in enumerate(segs):
+        a = s["start"]
+        cover = sum(max(0.0, min(x["end"], a + win_s) - max(x["start"], a)) for x in segs[i:i + 80] if x["start"] < a + win_s)
+        if cover >= min_cover * win_s:
+            w = s.get("words") or []
+            return float(w[0]["s"] if w else a)
+    return float(segs[0]["start"]) if segs else 0.0
+
+
+def camera_map(subj: dict, vids: dict) -> dict:
+    """subject (guest/host/both) -> camera role key; missing subjects fall back to the best available camera."""
+    cam_of = {}
+    for k, v in (subj or {}).items():
+        if k in vids:
+            cam_of.setdefault(v.get("shows") if isinstance(v, dict) else v, k)
+    for r in vids:                                       # roles without a subjects entry: name = subject
+        cam_of.setdefault("both" if r == "wide" else r, r)
+    any_cam = next(iter(vids))
+    for who in ("guest", "host", "both"):
+        if who not in cam_of:
+            cam_of[who] = cam_of.get("both") or any_cam if who != "both" else None
+    return cam_of
+
+
 def _run(cfg: Config, cp: dict):
     fps = cfg.fps
-    hop = CACHE_SR // fps
     hop_s = 1 / fps
-    body = cfg.get("body", default={}) or {}
+    body = dict(cfg.get("body", default={}) or {})
     tr = load_result(cfg, "transcribe")
     import json
     T = json.load(open(cfg.outp("transcript_conversation.json"), encoding="utf8"))["segments"]
     offs = load_result(cfg, "offsets")["sessions"]["conversation"]
     cache = ensure_cache(cfg, "conversation")
-    lg, lh = frame_db(load_f32(cache["guest"]), hop), frame_db(load_f32(cache["host"]), hop)
+    lg, lh = frame_db_fps(load_f32(cache["guest"]), CACHE_SR, cfg.fps_frac), frame_db_fps(load_f32(cache["host"]), CACHE_SR, cfg.fps_frac)
     n = min(len(lg), len(lh)); lg, lh = lg[:n], lh[:n]
     emix = np.maximum(lg, lh)
     words = {"guest": [], "host": []}
@@ -96,13 +125,17 @@ def _run(cfg: Config, cp: dict):
         words[k].sort()
     allw = sorted(words["guest"] + words["host"])
     # body in / out
+    auto_in = body.get("in_word_s") in (None, "", "auto")
+    if auto_in:
+        body["in_word_s"] = auto_body_in(T)
+        log(f"[camplan] body.in_word_s not set -> auto {body['in_word_s']:.2f} s (first sustained conversation); set it in episode.yaml to override")
     t_in = snap_min(emix, float(body["in_word_s"]) - float(body.get("pre_s", 0.18)), -0.06, 0.04, hop_s)
     if body.get("out_word_s"):
         t_out = float(body["out_word_s"])
     else:
         t_out = n * hop_s
     t_out = snap_min(emix, t_out + float(body.get("post_s", 0.6)), -0.1, 0.2, hop_s)
-    a, b = int(t_in * fps), int(t_out * fps)
+    a, b = int(round(t_in * fps)), int(round(t_out * fps))
     tau = speaker_split(lg[a:b], lh[a:b])[0]
     st, both, d = speaker_state(lg, lh, tau, float(cp.get("hyst_db", 3.0)), int(round(float(cp.get("hold_s", 0.6)) * fps)))
     segs = [s for s in segments(st[a:b], hop_s)]
@@ -131,7 +164,11 @@ def _run(cfg: Config, cp: dict):
     out = []
     cross_min = float(cp.get("crosstalk_wide_s", 1.5))
     from scipy.ndimage import binary_closing, label
-    bc = binary_closing(both[a:b], structure=np.ones(int(0.4 * fps), bool))
+    subj = cfg.get("cameras", "subjects", default={}) or {}
+    vids = cfg.sessions["conversation"]["videos"]
+    cam_of = camera_map(subj, vids)
+    has_wide = bool(cam_of.get("both"))
+    bc = binary_closing(both[a:b], structure=np.ones(max(1, int(round(0.4 * fps))), bool))
     lab, nl = label(bc)
     cross = []
     for k in range(1, nl + 1):
@@ -142,6 +179,8 @@ def _run(cfg: Config, cp: dict):
     max_s, wide_s, gap_min = float(cp.get("max_shot_s", 25)), float(cp.get("wide_s", 3.0)), float(cp.get("gap_s", 0.25))
     gaps = [(e1, s2) for (s1, e1), (s2, e2) in zip(allw[:-1], allw[1:]) if s2 - e1 >= gap_min]
     gap_starts = np.array([g[0] for g in gaps])
+    if not has_wide:
+        cross = []
     wides = list(cross)
     # monologue cutaways: only on shots longer than wide_min_shot_s (default = max_shot_s), k = floor(L / wide_every_s) (>= 1),
     # longest monologues first, until the optional budget wide_target_share (of the body, crosstalk wides included) is used
@@ -151,7 +190,7 @@ def _run(cfg: Config, cp: dict):
     budget = None
     if cp.get("wide_target_share"):
         budget = float(cp["wide_target_share"]) * (t_out - t_in) - sum(e - s_ for s_, e in cross)
-    for sh in sorted(shots, key=lambda x: x["a"] - x["b"]):
+    for sh in (sorted(shots, key=lambda x: x["a"] - x["b"]) if has_wide else []):
         L = sh["b"] - sh["a"]
         if L <= min_mono:
             continue
@@ -229,21 +268,17 @@ def _run(cfg: Config, cp: dict):
                     break
                 nxt = [g for g in gaps if g[0] >= fstep + 2.5 and g[0] <= fstep + 6]
                 we = min((nxt[0][0] + 0.06) if nxt else fstep + 3.0, sh["b"])
-                other = "wide" if sh["who"] != "wide" else ("guest" if sum(1 for w in words["guest"] if fstep <= w[0] <= we) >= sum(1 for w in words["host"] if fstep <= w[0] <= we) else "host")
+                other = "wide" if (sh["who"] != "wide" and has_wide) else ({"guest": "host", "host": "guest"}.get(sh["who"]) if sh["who"] != "wide" else None) or ("guest" if sum(1 for w in words["guest"] if fstep <= w[0] <= we) >= sum(1 for w in words["host"] if fstep <= w[0] <= we) else "host")
                 rest = {**sh, "a": we} if sh["b"] - we > 0.04 else None
                 shots[j] = {**sh, "b": fstep}
                 shots.insert(j + 1, {"a": fstep, "b": we, "who": other, "reason": "step_cut"})
                 if rest:
                     shots.insert(j + 2, rest)
                 break
-    # camera of each subject
-    subj = cfg.get("cameras", "subjects", default={})
-    cam_of = {v["shows"]: k for k, v in subj.items()}
-    vids = cfg.sessions["conversation"]["videos"]
     # frame grid + step splits
     edl, n_split = [], 0
     for sh in shots:
-        cam = cam_of["both"] if sh["who"] == "wide" else cam_of[sh["who"]]
+        cam = cam_of["both"] if (sh["who"] == "wide" and has_wide) else cam_of[sh["who"] if sh["who"] != "wide" else "guest"]
         tab = offs["tables"][f"cam_{cam}"]
         steps = [s["t"] for s in offs["steps"][f"cam_{cam}"]]
         fa, fb = int(round((sh["a"] - t_in) * fps)), int(round((sh["b"] - t_in) * fps))
@@ -273,22 +308,31 @@ def _run(cfg: Config, cp: dict):
         w = csv.writer(f)
         w.writerow(["id", "tl_in", "tl_in_f", "dur_f", "cam", "subject", "src_in_f", "mix_in_s", "mix_out_s", "offset_s", "reason"])
         for e in edl:
-            w.writerow([e["id"], tc(e["tl_in_f"] / fps, True), e["tl_in_f"], e["dur_f"], e["cam"], e["subject"], e["src_in_f"],
+            w.writerow([e["id"], tc(e["tl_in_f"] / fps, True, fps), e["tl_in_f"], e["dur_f"], e["cam"], e["subject"], e["src_in_f"],
                         e["mix_in_s"], e["mix_out_s"], e["offset_s"], e["reason"]])
+    shows = {c: next((s_ for s_, k in cam_of.items() if k == c and s_ in ("guest", "host", "both") and
+                      (s_ != "both" or has_wide)), "unused") for c in vids}
+    for c in vids:      # explicit subjects mapping wins for the report
+        v = subj.get(c)
+        if v:
+            shows[c] = v.get("shows") if isinstance(v, dict) else v
     res = {"fps": fps, "body_in_mix_s": t_in, "body_out_mix_s": t_out, "tau_db": tau, "params": cp, "edl": edl,
-           "cam_subjects": {k: v["shows"] for k, v in subj.items()}}
+           "cam_subjects": shows, "auto_body_in": auto_in}
     L = [f"# camplan {cfg.raw.get('episode', '')} body: mix {tc(t_in)}.{int(t_in % 1 * 100):02d} -> {tc(t_out)}.{int(t_out % 1 * 100):02d} = {tc(tot / fps)} ({tot} f); tau {tau:+.1f} dB, hysteresis ±{cp.get('hyst_db', 3.0)} dB, hold {cp.get('hold_s', 0.6)} s",
          f"- shots {len(edl)}; mean {lens.mean():.1f} s, median {np.median(lens):.1f} s, min {lens.min():.1f} s, max {lens.max():.1f} s",
-         "- per camera (file -> subject): " + "; ".join(f"{c} ({subj[c]['shows']}) {share[c] * 100:.0f}% / {nshots[c]} shots" for c in vids),
-         f"- wide: {sum(1 for e in edl if e['cam'] == cam_of['both'] and e['reason'].startswith('crosstalk'))} crosstalk, "
-         f"{sum(1 for e in edl if e['cam'] == cam_of['both'] and e['reason'].startswith('cutaway'))} monologue cutaways; cuts placed on sync steps {sum(1 for e in edl if e['reason'] == 'step_cut')}; uncorrected step spans {n_split}",
+         "- per camera (file -> subject): " + "; ".join(f"{c} ({shows[c]}) {share[c] * 100:.0f}% / {nshots[c]} shots" for c in vids),
+         f"- wide: {sum(1 for e in edl if has_wide and e['cam'] == cam_of['both'] and e['reason'].startswith('crosstalk'))} crosstalk, "
+         f"{sum(1 for e in edl if has_wide and e['cam'] == cam_of['both'] and e['reason'].startswith('cutaway'))} monologue cutaways{'' if has_wide else ' (no wide camera: 2-cam mode)'}; cuts placed on sync steps {sum(1 for e in edl if e['reason'] == 'step_cut')}; uncorrected step spans {n_split}",
          f"- shots > {cp.get('max_shot_s', 25)} s left: {int((lens > float(cp.get('max_shot_s', 25)) + 0.01).sum())}; shots < 2 s: {int((lens < 2).sum())}",
          "- files: camplan.json (EDL, body timeline frames from in-point), edl_body.csv"]
     flags = []
     if n_split:
         flags.append(f"{n_split} shot(s) still span a sync step (split with new offset = visible skip)")
     if any(e["assumed_offset"] for e in edl):
-        flags.append("host-medium (guest close-up) uses the ASSUMED offset table (= wide); see offsets_summary.md visual check")
+        flags.append("a camera without its own audio sync uses an ASSUMED offset table; see offsets_summary.md (visual check)")
+    if auto_in:
+        flags.append(f"body start auto-detected at mix {tc(body['in_word_s'])} ({body['in_word_s']:.2f} s): check the first sentence, "
+                     "set body.in_word_s to override")
     if lens.min() < float(cp.get("min_shot_s", 1.0)) - 1e-6:
         flags.append(f"shot shorter than min ({lens.min():.2f} s)")
     res["flags"] = flags

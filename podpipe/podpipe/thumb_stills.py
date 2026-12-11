@@ -14,7 +14,9 @@ white/accent with underline, only a mild pop (contrast/colour/brightness as conf
 from __future__ import annotations
 import json, os, re, subprocess, unicodedata
 import numpy as np
-from .common import Config, run_stage, log, load_result, load_font, font_path, hex_rgb, SHOW_DEFAULTS
+from .common import Config, run_stage, log, load_result, load_font, font_path, hex_rgb, SHOW_DEFAULTS, atomic_download, ffprobe
+
+YUNET_URL = "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
 from .offsets import off_at
 
 FPS_S = 5
@@ -32,8 +34,10 @@ def _frames(path, t0, dur, w=SW, h=SH, fps=FPS_S):
 def _yunet(cfg):
     import cv2
     p = os.path.join(cfg.cache_dir, "yunet.onnx")
-    if not os.path.exists(p):
-        raise SystemExit("YuNet model missing in cache (run the captions stage first, it downloads it)")
+    try:      # on demand (no dependency on the captions stage); .tmp + rename, so a broken download is never reused
+        atomic_download(YUNET_URL, p, timeout=120, min_bytes=100_000)
+    except Exception as e:
+        raise SystemExit(f"could not download the YuNet face model ({e}); check the internet connection and run again")
     return cv2.FaceDetectorYN.create(p, "", (SW, SH), 0.7)
 
 
@@ -80,7 +84,8 @@ def compose(still, box4k, lines, out_png, out_jpg, font, accent, pop, side="righ
     from PIL import Image, ImageDraw, ImageFont, ImageEnhance
     im = Image.open(still).convert("RGB")
     x, y, w, h = box4k
-    S = int(np.clip(h * 2.5, 900, 1500)); cx = x + w / 2
+    k = im.height / 2160.0                         # crop limits scale with the source resolution (4K, 1080p, ...)
+    S = int(min(np.clip(h * 2.5, 900 * k, 1500 * k), im.height, im.width)); cx = x + w / 2
     cy = y + h * 0.62
     x0 = int(np.clip(cx - S / 2, 0, im.width - S)); y0 = int(np.clip(cy - S * 0.5, 0, im.height - S))
     ph = im.crop((x0, y0, x0 + S, y0 + S)).resize((H, H), Image.LANCZOS)
@@ -143,8 +148,12 @@ def _run(cfg: Config, tp: dict):
     fps = cfg.fps
     sess = tp.get("session", "conversation")
     cp = load_result(cfg, "camplan"); subj = tp.get("subject", "guest")
-    camk = next(k for k, v in cp["cam_subjects"].items() if v == subj)
+    camk = next((k for k, v in cp["cam_subjects"].items() if v == subj), None)
+    if camk is None:
+        raise SystemExit(f"thumb_stills.subject {subj!r}: no camera shows that person (camplan cam_subjects {cp['cam_subjects']}); "
+                         "set thumb_stills.subject to one of those values")
     video = cfg.p(cfg.sessions[sess]["videos"][camk])
+    src_w = int(next(s for s in ffprobe(video)["streams"] if s["codec_type"] == "video")["width"])
     rows = load_result(cfg, "offsets")["sessions"][sess]["tables"][f"cam_{camk}"]
     P = {p["id"]: p for p in json.load(open(cfg.outp(tp.get("paragraph_index", "paragraph_index_conversation.json")), encoding="utf8"))}
     det = _yunet(cfg)
@@ -184,7 +193,7 @@ def _run(cfg: Config, tp: dict):
         sf = int(round(best["src_t"] * fps)); st = sf / fps
         png = os.path.join(out_dir, f"{num}_STILL_{ti + 1:02d}_{gname}_{t['key']}_src{sf}.png")
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{st:.4f}", "-i", video, "-map", "0:v:0", "-frames:v", "1", png], check=True)
-        k4 = 3840 / SW
+        k4 = src_w / SW
         cands.append({"key": t["key"], "topic": ti, "still": png, "src_frame": sf, "src_t": round(st, 3), "mix_s": round(best["mix"], 2),
                       "score": round(best["score"], 2), "box4k": [int(v * k4) for v in best["box"]], "eye_rel": round(best["eye"] / med, 2),
                       "headline": t["headline"], "side": t.get("side", "right")})

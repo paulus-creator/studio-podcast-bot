@@ -7,8 +7,18 @@ import collections, difflib, hashlib, json, os, re, time
 import numpy as np
 from .common import (Config, _fsig, speaker_split, ensure_cache, load_f32, frame_db, run_stage, log, tc, CACHE_SR, write_json, load_result)
 
-HALLU = [r"untertitel", r"amara\.org", r"vielen dank fürs zuschauen", r"copyright", r"zdf", r"swr", r"abonnier",
-         r"thanks for watching", r"bis zum nächsten mal", r"musik$"]
+# Whisper hallucinations on silence/music (only dropped when the whole segment is <= 8 words and matches)
+HALLU_DE = [r"untertitel", r"amara\.org", r"vielen dank fürs zuschauen", r"zdf", r"\bswr\b", r"abonnier",
+            r"bis zum nächsten mal", r"musik$", r"untertitelung"]
+HALLU_EN = [r"subtitles? by", r"captions? by", r"transcri(bed|ption) by", r"thanks? (you )?for watching", r"please subscribe",
+            r"like and subscribe", r"see you (in the )?next (time|video)", r"^\W*music\W*$", r"^\W*\[?(music|applause)\]?\W*$",
+            r"www\.", r"♪"]
+HALLU = HALLU_DE + HALLU_EN + [r"copyright", r"amara\.org"]
+
+
+def threads() -> int:
+    """All performance cores minus one for the system (Apple silicon 8-24 cores, Intel 4-16)."""
+    return max(2, min(16, (os.cpu_count() or 4) - 1))
 HOP = int(0.1 * CACHE_SR)
 
 
@@ -160,20 +170,50 @@ def run(cfg: Config, force=False):
     run_stage(cfg, "transcribe", lambda: _run(cfg, tp), params, ins, force)
 
 
+def speed_test(model_name="large-v3-turbo", seconds=60, audio=None, hours=1.5, language="en"):
+    """Onboarding: download the model once (shows progress), transcribe `seconds` of audio, report realtime factor and an
+    ETA for an episode of `hours` (two ISO channels). Returns a dict."""
+    from faster_whisper import WhisperModel, download_model
+    t0 = time.time()
+    path = download_model(model_name)
+    dl = time.time() - t0
+    model = WhisperModel(path, device="cpu", compute_type="int8", cpu_threads=threads())
+    if audio:
+        import subprocess
+        b = subprocess.run(["ffmpeg", "-v", "error", "-ss", "60", "-t", str(seconds), "-i", audio, "-ac", "1", "-ar", str(CACHE_SR),
+                            "-f", "f32le", "-"], capture_output=True).stdout
+        x = np.frombuffer(b, np.float32)
+    else:      # synthetic speech-like signal (only measures compute; real audio gives the better estimate)
+        t = np.arange(int(seconds * CACHE_SR)) / CACHE_SR
+        x = (0.1 * np.sin(2 * np.pi * 180 * t) * (np.sin(2 * np.pi * 3 * t) > 0)).astype(np.float32)
+    if len(x) < CACHE_SR * 5:
+        raise SystemExit(f"speed test: could not read audio from {audio}")
+    t1 = time.time()
+    segs, _ = model.transcribe(x, language=language, beam_size=5, word_timestamps=True, vad_filter=True)
+    text = " ".join(s.text for s in segs)
+    dt = time.time() - t1
+    rtf = dt / (len(x) / CACHE_SR)
+    eta_min = rtf * hours * 3600 * 2 / 60
+    return {"model": model_name, "model_path": path, "download_or_check_s": round(dl, 1), "audio_s": round(len(x) / CACHE_SR, 1),
+            "compute_s": round(dt, 1), "realtime_factor": round(rtf, 3), "threads": threads(),
+            "eta_minutes_for_episode": round(eta_min), "episode_hours": hours, "sample_text": text[:200]}
+
+
 def _run(cfg: Config, tp: dict):
     from faster_whisper import WhisperModel
     gl = cfg.get("glossary", default={}) or {}
     names = gl.get("names", [])
     host, guest = cfg.name("host"), cfg.name("guest")
     show = cfg.get("show", "name", default="") or ""
-    if str(cfg.get("language", default="de")).startswith("de"):
+    if cfg.language == "de":
         ctx = f" Gespräch im Podcast «{show}» zwischen {host} und {guest}. Begriffe: "
     else:
         ctx = f" Conversation on the podcast «{show}» between {host} and {guest}. Terms: "
     prompt = (gl.get("extra_prompt", "") + ctx + ", ".join(names) + ".").strip()
     hot = " ".join(names)
-    model = WhisperModel(tp.get("model", "large-v3-turbo"), device="cpu", compute_type=tp.get("compute_type", "int8"), cpu_threads=8)
-    lang = cfg.get("language", default="de")
+    model = WhisperModel(tp.get("model", "large-v3-turbo"), device="cpu", compute_type=tp.get("compute_type", "int8"),
+                         cpu_threads=int(tp.get("cpu_threads") or threads()))
+    lang = cfg.language
     res = {"model": tp.get("model", "large-v3-turbo"), "prompt": prompt, "sessions": {}}
     L = [f"# transcribe {cfg.raw['episode']} ({res['model']}, int8, {lang}); time axis = MixPre time (video = mix + offset, see sync)"]
     flags, tag = [], {"guest": "G", "host": "H"}
@@ -244,7 +284,7 @@ def _run(cfg: Config, tp: dict):
             info["noprompt_text"] = " ".join(x["text"] for x in sg2)
             info["prompt_text"] = " ".join(x["text"] for x in raw[who])
         # paragraph index (conversation-sized sessions)
-        if dur_s > 300:
+        if nm == "conversation" or dur_s > 300:
             P = paragraphs(kept)
             lines = [f"# paragraph index {cfg.raw['episode']} {nm}: P### mix-time start-end speaker(G={guest}, H={host}) length/words: text",
                      "# mix time; video time = mix + offset (see sync_summary.md). '*' not used here; backchannels folded into paragraphs."]

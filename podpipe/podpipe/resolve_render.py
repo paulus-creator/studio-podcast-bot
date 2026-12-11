@@ -11,7 +11,7 @@ def main(jp, rp):
     r = connect(load_api())
     pm = r.GetProjectManager()
     p = pm.GetCurrentProject()
-    if job.get("project") and p.GetName() != job["project"]:
+    if job.get("project") and (p is None or p.GetName() != job["project"]):
         p = pm.LoadProject(job["project"]) or sys.exit(f"cannot load project {job['project']}")
     tl = next((p.GetTimelineByIndex(i) for i in range(1, p.GetTimelineCount() + 1) if p.GetTimelineByIndex(i).GetName() == job["timeline"]), None)
     if tl is None:
@@ -24,6 +24,13 @@ def main(jp, rp):
     else:
         s["SelectAllFrames"] = True
     ok_set = p.SetRenderSettings(s)
+    if not ok_fmt or not ok_set:      # never render with silently ignored settings
+        bad = {"status": {"JobStatus": "Aborted"}, "format_ok": bool(ok_fmt), "settings_ok": bool(ok_set),
+               "error": ("render format/codec %s/%s rejected" % (job.get("format", "mov"), job.get("codec", "H264")) if not ok_fmt
+                         else "render settings rejected: %s" % sorted(s))}
+        json.dump(bad, open(rp, "w", encoding="utf8"), indent=1)
+        sys.exit("RENDER-ABORT " + bad["error"] + " (check Resolve > Deliver; codec names: "
+                 + json.dumps(p.GetRenderCodecs(job.get("format", "mov")) or {}) + ")")
     jid = p.AddRenderJob()
     if not jid:
         sys.exit("AddRenderJob failed")

@@ -11,10 +11,13 @@ from .common import Config, speaker_split, ensure_cache, load_f32, frame_db, run
 PROB = {"guest": 1, "host": 2}
 
 
-def exact_peaks(path: str, nch: int = 4):
+def exact_peaks(path: str, nch: int | None = None):
+    """Exact sample peak + RMS (dBFS) per WAV file channel; the channel count is read from the file (1..N)."""
     import soundfile as sf
+    info = sf.info(path)
+    nch = int(info.channels)
     pk = np.zeros(nch); ss = np.zeros(nch); n = 0
-    for blk in sf.blocks(path, blocksize=44100 * 30, dtype="float32"):
+    for blk in sf.blocks(path, blocksize=int(info.samplerate) * 30, dtype="float32", always_2d=True):
         pk = np.maximum(pk, np.abs(blk).max(0)); ss += (blk.astype(np.float64) ** 2).sum(0); n += len(blk)
     return 20 * np.log10(pk + 1e-12), 10 * np.log10(ss / max(n, 1) + 1e-20)
 
@@ -73,10 +76,17 @@ def _session(cfg, nm, s, ap, transcript):
     r = {"duration_s": n / fs}
     peaks, rms = exact_peaks(cfg.p(s["mixpre"]))
     names = {"mix": (0, 1), "guest": (cfg.chan("guest") - 1,), "host": (cfg.chan("host") - 1,)}
-    r["wav"] = {"peak_dbfs": {"guest": float(peaks[cfg.chan("guest") - 1]), "host": float(peaks[cfg.chan("host") - 1]),
-                               "mixL": float(peaks[0]), "mixR": float(peaks[1])},
-                "rms_dbfs_overall": {"guest": float(rms[cfg.chan("guest") - 1]), "host": float(rms[cfg.chan("host") - 1]),
-                                     "mixL": float(rms[0]), "mixR": float(rms[1])}}
+    nch = len(peaks)
+    gi, hi = cfg.chan("guest") - 1, cfg.chan("host") - 1
+    if not (0 <= gi < nch and 0 <= hi < nch):
+        raise SystemExit(f"{s['mixpre']}: {nch} channels, but guest/host are mapped to WAV file channels {gi + 1}/{hi + 1}")
+    mL, mR = 0, (1 if nch >= 2 else 0)
+    r["wav"] = {"channels": nch, "peak_dbfs": {"guest": float(peaks[gi]), "host": float(peaks[hi]),
+                               "mixL": float(peaks[mL]), "mixR": float(peaks[mR])},
+                "rms_dbfs_overall": {"guest": float(rms[gi]), "host": float(rms[hi]),
+                                     "mixL": float(rms[mL]), "mixR": float(rms[mR])},
+                "per_channel_peak_dbfs": [round(float(x), 2) for x in peaks],
+                "per_channel_rms_dbfs": [round(float(x), 2) for x in rms]}
     only = s.get("only")
     # speech gate thresholds: max(p10+14, p90-24)
     p10 = {k: float(np.percentile(LV[k], 10)) for k in LV}

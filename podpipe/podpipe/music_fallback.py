@@ -159,7 +159,12 @@ def main(argv=None):
             print(f"{x['score']:5.2f}  {x['title'][:38]:38s} {x['bpm'] or '?':>4} BPM  {m}:{sec:02d}  {x['fit']:8s} {x['genre']:12s} {', '.join(x['moods'])}")
     elif a.cmd == "download":
         r = download(a.title, a.episode)
-        print(f"saved {r['file']}\ncredit file {r['credit_file']}\n\nPut this in the YouTube/Spotify description:\n{r['credit']}")
+        print(f"saved {r['file']}\ncredit file {r['credit_file']}\n"
+              f"BPM: {r['bpm'] if r['bpm'] else 'unknown (leave intro.music.bpm empty: it is estimated from the track)'}"
+              f"   duration: {r['duration_s']} s\n"
+              f"episode.yaml:  intro: {{music: {{file: MUSIC/{os.path.basename(r['file'])}"
+              f"{', bpm: ' + str(r['bpm']) if r['bpm'] else ''}}}}}\n\n"
+              f"Put this in the YouTube/Spotify description (added automatically by `copy`):\n{r['credit']}")
     else:
         print(credit(find(a.title)["title"]))
 

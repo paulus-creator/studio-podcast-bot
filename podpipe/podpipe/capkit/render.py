@@ -1,11 +1,18 @@
 # KINETIK caption renderer: data comes from capdata.py (CAPSPEC json); fonts via CAPFONT_SERIF / CAPFONT_SANS.
-import sys, math, subprocess, functools, json
+import sys, math, subprocess, functools, json, tempfile
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 from capdata import *
+import capdata as _cd
 import os
+_S=_cd._S
 HERE=os.path.dirname(os.path.abspath(__file__)); FD=os.path.join(HERE,'fonts')
-S=int(os.environ.get('CAPSCALE','2'))
-F={'iserif_i':os.environ.get('CAPFONT_SERIF') or FD+'/InstrumentSerif-Italic.ttf','inter':os.environ.get('CAPFONT_SANS') or FD+'/InterTight-VariableFont_wght.ttf'}
+# render scale: 1920x1080 layout * S (2 -> UHD, 1 -> HD), from the episode resolution unless CAPSCALE is set
+S=int(os.environ.get('CAPSCALE') or max(1,round(_S.get('size',[3840,2160])[1]/1080)))
+FPSR=str(_S.get('fps_rational') or FPS)
+_SER=os.environ.get('CAPFONT_SERIF') or FD+'/InstrumentSerif-Italic.ttf'
+F={'iserif_i':_SER,'gel_i':_SER,
+   'inter':os.environ.get('CAPFONT_SANS') or FD+'/InterTight-VariableFont_wght.ttf',
+   'anton':os.environ.get('CAPFONT_DISPLAY') or FD+'/Anton-Regular.ttf'}
 ACC=os.environ.get('CAPACCENT','E0457B').lstrip('#'); MAG=tuple(int(ACC[i:i+2],16) for i in (0,2,4))+(255,); WHITE=(255,255,255,255); CREAM=(246,240,232,255)
 @functools.lru_cache(None)
 def font(name,size,wght=None):
@@ -352,7 +359,7 @@ def qc_boxes(boxes,sh,t,log):
 def render(con,t0,t1,outp,src='intro_hq.mp4',crf=18):
     LAY=layouts(con); log=[]
     n=int(round((t1-t0)*FPS))
-    cmd=['ffmpeg','-v','error','-y','-ss',f'{t0:.3f}','-i',src,'-f','rawvideo','-pix_fmt','rgba','-s','1920x1080','-r',str(FPS),'-i','-',
+    cmd=['ffmpeg','-v','error','-y','-ss',f'{t0:.3f}','-i',src,'-f','rawvideo','-pix_fmt','rgba','-s','1920x1080','-r',FPSR,'-i','-',
          '-filter_complex','[0:v][1:v]overlay=0:0:format=auto,format=yuv420p[v]','-map','[v]','-map','0:a','-t',f'{n/FPS:.3f}',
          '-c:v','libx264','-preset','medium','-crf',str(crf),'-profile:v','high','-c:a','aac','-b:a','192k','-movflags','+faststart',outp]
     pr=subprocess.Popen(cmd,stdin=subprocess.PIPE)
@@ -363,8 +370,8 @@ def render(con,t0,t1,outp,src='intro_hq.mp4',crf=18):
     return log
 def render_alpha(con,t0,t1,outp):
     LAY=layouts(con); log=[]; n=int(round((t1-t0)*FPS)); busy=[]
-    cmd=['ffmpeg','-v','error','-y','-f','rawvideo','-pix_fmt','rgba','-s',f'{W_*S}x{H_*S}','-r',str(FPS),'-i','-',
-         '-c:v','prores_ks','-profile:v','4444','-pix_fmt','yuva444p10le','-alpha_bits','16','-vendor','apl0','-r',str(FPS),'-timecode','00:00:00:00',outp]
+    cmd=['ffmpeg','-v','error','-y','-f','rawvideo','-pix_fmt','rgba','-s',f'{W_*S}x{H_*S}','-r',FPSR,'-i','-',
+         '-c:v','prores_ks','-profile:v','4444','-pix_fmt','yuva444p10le','-alpha_bits','16','-vendor','apl0','-r',FPSR,'-timecode','00:00:00:00',outp]
     pr=subprocess.Popen(cmd,stdin=subprocess.PIPE)
     empty=Image.new('RGBA',(W_*S,H_*S),(0,0,0,0)).tobytes()
     for k in range(n):
@@ -380,8 +387,11 @@ def render_alpha(con,t0,t1,outp):
         json.dump({'issues':log,'last_caption_frame':last,'frames':n,'busy_frames':sum(busy)},open(os.environ['CAPQC'],'w'))
 def still(con,t,outp,src='intro_hq.mp4'):
     LAY=layouts(con)
-    subprocess.run(['ffmpeg','-v','error','-y','-ss',f'{t:.3f}','-i',src,'-frames:v','1','/tmp/_bg.png'],check=True)
-    bg=Image.open('/tmp/_bg.png').convert('RGBA'); can,boxes,sh=frame(con,t+1e-4,LAY); log=[]; qc_boxes(boxes,sh,t,log)
+    with tempfile.TemporaryDirectory() as td:
+        bgp=os.path.join(td,'bg.png')
+        subprocess.run(['ffmpeg','-v','error','-y','-ss',f'{t:.3f}','-i',src,'-frames:v','1',bgp],check=True)
+        bg=Image.open(bgp).convert('RGBA'); bg.load()
+    can,boxes,sh=frame(con,t+1e-4,LAY); log=[]; qc_boxes(boxes,sh,t,log)
     bg.alpha_composite(can); bg.convert('RGB').save(outp,quality=93); return log
 if __name__=='__main__':
     con=sys.argv[1]; mode=sys.argv[2]

@@ -1,0 +1,20 @@
+# Tested pins for Python 3.12 on macOS (Apple silicon arm64 and Intel x86_64), verified with
+# Apple silicon wheels need macOS 14+ (onnxruntime) / 13+ (OpenCV); Intel Macs: see constraints.txt
+#   pip download --only-binary=:all: --python-version 3.12 --platform macosx_11_0_arm64 / macosx_10_15_x86_64
+# Install:  venv/bin/pip install -r requirements.txt -c constraints.txt
+# Intel Macs get the last wheels built for x86_64 (onnxruntime, OpenCV) via the platform markers below.
+faster-whisper==1.2.1
+ctranslate2==4.9.2
+av==19.0.2
+tokenizers==0.23.3
+huggingface_hub==2.7.0
+numpy==2.5.5
+scipy==1.18.1
+soundfile==0.14.0
+PyYAML==6.0.4
+pillow==13.0.0
+requests==2.34.2
+onnxruntime==1.32.0; platform_machine == "arm64" or sys_platform != "darwin"
+onnxruntime==1.19.2; sys_platform == "darwin" and platform_machine == "x86_64"
+opencv-python-headless==5.0.0.93; platform_machine == "arm64" or sys_platform != "darwin"
+opencv-python-headless==4.10.0.84; sys_platform == "darwin" and platform_machine == "x86_64"

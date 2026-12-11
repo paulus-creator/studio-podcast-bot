@@ -6,7 +6,10 @@ from __future__ import annotations
 import os
 import numpy as np
 from scipy.signal import welch, resample_poly
-from .common import Config, run_stage, log, tc, run as sh, load_result, ensure_cache, load_f32, frame_db, CACHE_SR, _fsig
+from .common import (Config, run_stage, log, tc, run as sh, load_result, ensure_cache, load_f32, frame_db, CACHE_SR, _fsig,
+                     require_free_space, check_mounted)
+
+DEFAULT_LAYOUT = [{"session": "conversation"}]
 
 
 def layout_parts(cfg, lay):
@@ -79,10 +82,21 @@ def _measure(cfg, parts, who, flac, gain_db, ap):
 
 
 def _run(cfg: Config, ap: dict):
-    lay = ap["layout"]
+    import soundfile as sf
+    lay = ap.get("layout") or DEFAULT_LAYOUT
+    for it in lay:
+        if "session" in it and it["session"] not in cfg.sessions:
+            raise SystemExit(f"audio.layout uses session '{it['session']}' but episode.yaml only has {sorted(cfg.sessions)}")
+        if "session" in it and not cfg.sessions[it["session"]].get("mixpre"):
+            raise SystemExit(f"session '{it['session']}' has no MixPre file (sessions.{it['session']}.mixpre); "
+                             "the Auphonic stems are cut from the MixPre ISO channels")
     parts = layout_parts(cfg, lay)
     wd = os.path.expanduser(ap.get("work_dir") or os.path.join(cfg.get("tools", "work_dir", default="~/podpipe_work"), str(cfg.raw["episode"])))
+    check_mounted(wd)
     os.makedirs(wd, exist_ok=True)
+    # two 24-bit mono 48 kHz FLAC stems (~60% of PCM) + temp file
+    require_free_space(wd, parts[-1]["ep_to"] * 48000 * 3 * 2 * 0.8 / 1e9 + 1, "the Auphonic stems")
+    src_sr = int(sf.info(cfg.p(cfg.sessions[next(p for p in parts if p["kind"] == "src")["session"]]["mixpre"])).samplerate)
     an = load_result(cfg, "analyse")
     res = {"parts": parts, "work_dir": wd, "stems": {}, "measure": {}}
     L = [f"# audio {cfg.raw['episode']}: stems for Auphonic (48 kHz / 24-bit FLAC mono), stem time = layout below",
@@ -99,7 +113,7 @@ def _run(cfg: Config, ap: dict):
         ins, fc, k = [], [], 0
         for p in parts:
             if p["kind"] == "gap":
-                fc.append(f"aevalsrc=0:d={p['to']}:s=44100[p{k}]")
+                fc.append(f"aevalsrc=0:d={p['to']}:s={src_sr}[p{k}]")
             else:
                 s = cfg.sessions[p["session"]]
                 path = cfg.p(s["mixpre"])
@@ -107,9 +121,10 @@ def _run(cfg: Config, ap: dict):
                     ins.append(path)
                 ii = ins.index(path)
                 if who in p.get("mute", []):
-                    fc.append(f"aevalsrc=0:d={p['to'] - p['from']:.6f}:s=44100[p{k}]")
+                    fc.append(f"aevalsrc=0:d={p['to'] - p['from']:.6f}:s={src_sr}[p{k}]")
                 else:
-                    fc.append(f"[{ii}:a]pan=mono|c0=c{cfg.chan(who) - 1},atrim=start={p['from']:.6f}:end={p['to']:.6f},asetpts=N/SR/TB[p{k}]")
+                    fc.append(f"[{ii}:a]pan=mono|c0=c{cfg.chan(who) - 1},atrim=start={p['from']:.6f}:end={p['to']:.6f},asetpts=N/SR/TB,"
+                              f"aresample={src_sr}[p{k}]")
             k += 1
         fc.append("".join(f"[p{i}]" for i in range(k)) + f"concat=n={k}:v=0:a=1,{_filters(who, ap, gain)}[o]")
         out = os.path.join(wd, f"{tag}_{cfg.raw['episode']}.flac")
@@ -167,4 +182,5 @@ def _run(cfg: Config, ap: dict):
 def run(cfg: Config, force=False):
     ap = cfg.get("audio", default={}) or {}
     ins = [cfg.p(s["mixpre"]) for s in cfg.sessions.values() if s.get("mixpre")] + [cfg.outp("analyse.json")]
+    ap = dict(ap, layout=ap.get("layout") or DEFAULT_LAYOUT)
     run_stage(cfg, "audio", lambda: _run(cfg, ap), {"a": ap, "people": cfg.people_fp}, ins, force)

@@ -187,6 +187,8 @@ def run(cfg: Config, force=False):
     sp = cfg.get("sync", default={})
     ins = []
     for s in cfg.sessions.values():
+        if not s.get("mixpre"):
+            continue
         ins += [cfg.p(s["mixpre"])] + [cfg.p(v) for v in (s.get("videos") or {}).values()]
         if s.get("program_audio"):
             ins.append(cfg.p(s["program_audio"]))
@@ -197,6 +199,9 @@ def _sync(cfg: Config, sp: dict):
     res = {"convention": "video_time = mixpre_time + offset", "sessions": {}}
     flags, L = [], [f"# sync {cfg.raw['episode']} (video = mix + offset; 1 frame = {1000 / cfg.fps:.0f} ms)"]
     for nm, s in cfg.sessions.items():
+        if not s.get("mixpre"):
+            flags.append(f"{nm}: no MixPre WAV assigned -> not synced (assign sessions.{nm}.mixpre)")
+            continue
         cache = ensure_cache(cfg, nm)
         m = band_env(load_f32(cache["mix"]))
         dur_m = len(m) / R

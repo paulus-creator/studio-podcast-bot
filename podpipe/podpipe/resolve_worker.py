@@ -6,18 +6,42 @@ an existing timeline with the same name is only read back (bump the version inst
 import json, os, subprocess, sys, time
 
 
+APP = "/Applications/DaVinci Resolve/DaVinci Resolve.app"
+
+
 def load_api():
+    """Import DaVinciResolveScript with a specific message for each failure mode."""
     api = "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting"
     os.environ.setdefault("RESOLVE_SCRIPT_API", api)
-    os.environ.setdefault("RESOLVE_SCRIPT_LIB", "/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Libraries/Fusion/fusionscript.so")
-    sys.path.insert(0, os.path.join(os.environ["RESOLVE_SCRIPT_API"], "Modules"))
-    import DaVinciResolveScript as dvr
+    os.environ.setdefault("RESOLVE_SCRIPT_LIB", APP + "/Contents/Libraries/Fusion/fusionscript.so")
+    if not os.path.isdir(APP) and not os.path.exists(os.environ["RESOLVE_SCRIPT_LIB"]):
+        raise SystemExit("RESOLVE-DIAG not-installed: DaVinci Resolve Studio is not installed in /Applications "
+                         "(install it from blackmagicdesign.com, then start it once)")
+    mod = os.path.join(os.environ["RESOLVE_SCRIPT_API"], "Modules")
+    if not os.path.exists(os.path.join(mod, "DaVinciResolveScript.py")):
+        raise SystemExit(f"RESOLVE-DIAG api-missing: scripting module not found in {mod} (reinstall Resolve Studio)")
+    sys.path.insert(0, mod)
+    try:
+        import DaVinciResolveScript as dvr
+    except Exception as e:      # wrong python arch/version for fusionscript.so, damaged install, ...
+        raise SystemExit(f"RESOLVE-DIAG api-load-error: cannot load the Resolve scripting library ({type(e).__name__}: {e}). "
+                         f"Python used: {sys.executable} {sys.version.split()[0]}; set timeline.python to a python3 that "
+                         "matches your Mac (e.g. /usr/bin/python3 or $(brew --prefix)/bin/python3)")
+    if dvr is None or not hasattr(dvr, "scriptapp"):
+        raise SystemExit("RESOLVE-DIAG api-load-error: DaVinciResolveScript loaded without scriptapp (fusionscript.so missing?)")
     return dvr
+
+
+def _running():
+    try:
+        return subprocess.run(["pgrep", "-f", "DaVinci Resolve.app/Contents/MacOS/Resolve"], capture_output=True).returncode == 0
+    except Exception:
+        return None
 
 
 def connect(dvr, launch=True):
     r = dvr.scriptapp("Resolve")
-    if r is None and launch:
+    if r is None and launch and not _running():
         subprocess.run(["open", "-a", "DaVinci Resolve"], check=False)
         for _ in range(60):
             time.sleep(2)
@@ -26,8 +50,27 @@ def connect(dvr, launch=True):
                 time.sleep(5)
                 break
     if r is None:
-        raise SystemExit("Resolve not reachable (is external scripting enabled: Preferences > General > External scripting using Local?)")
+        if _running() is False:
+            raise SystemExit("RESOLVE-DIAG not-running: DaVinci Resolve is not running and could not be started; open it "
+                             "(and close any project-manager dialog), then run again")
+        raise SystemExit("RESOLVE-DIAG scripting-off: Resolve runs but refuses scripting. Either it is the free edition "
+                         "(external scripting needs Resolve STUDIO) or Preferences > System > General > 'External "
+                         "scripting using' is not 'Local' (set it, then QUIT and restart Resolve)")
+    prod = ""
+    try:
+        prod = r.GetProductName() or ""
+    except Exception:
+        pass
+    if prod and "studio" not in prod.lower():
+        raise SystemExit(f"RESOLVE-DIAG free-edition: connected to '{prod}'; podpipe needs DaVinci Resolve Studio")
     return r
+
+
+def _fr(v):
+    try:
+        return float(str(v).split()[0])
+    except (TypeError, ValueError, IndexError):
+        return 0.0
 
 
 def bin_path(root, path, create=True, mp=None):
@@ -84,7 +127,7 @@ def main(plan_path, res_path):
     dvr = load_api()
     r = connect(dvr, P.get("launch", True))
     pm = r.GetProjectManager()
-    say("Resolve", r.GetVersionString())
+    say("Resolve", r.GetVersionString(), getattr(r, "GetProductName", lambda: "")())
     exists = P["project"] in (pm.GetProjectListInCurrentFolder() or [])
     if exists:
         proj = pm.LoadProject(P["project"]); created = False
@@ -105,11 +148,12 @@ def main(plan_path, res_path):
         if proj.GetTimelineCount() == 0:
             w, h = P["resolution"]
             for k, v in (("timelineResolutionWidth", str(w)), ("timelineResolutionHeight", str(h)),
-                         ("timelineFrameRate", str(P["fps"])), ("timelinePlaybackFrameRate", str(P["fps"])),
-                         ("videoMonitorFormat", P.get("monitor_format", "UHD 2160p %d" % P["fps"]))):
+                         ("timelineFrameRate", str(P.get("fps_label", P["fps"]))),
+                         ("timelinePlaybackFrameRate", str(P.get("fps_label", P["fps"]))),
+                         ("videoMonitorFormat", P.get("monitor_format") or "UHD 2160p %s" % P.get("fps_label", P["fps"]))):
                 ok = proj.SetSetting(k, v); say("setting", k, v, ok)
-        fr = float(proj.GetSetting("timelineFrameRate"))
-        if abs(fr - P["fps"]) > 1e-6 or str(proj.GetSetting("timelineResolutionWidth")) != str(P["resolution"][0]):
+        fr = _fr(proj.GetSetting("timelineFrameRate"))
+        if abs(fr - float(P["fps"])) > 0.01 or str(proj.GetSetting("timelineResolutionWidth")) != str(P["resolution"][0]):
             raise SystemExit("project settings not as planned (fps %s, width %s); nothing built" % (fr, proj.GetSetting("timelineResolutionWidth")))
         # bins (mirror of the disk layout) + media
         for b in P["bins"]:

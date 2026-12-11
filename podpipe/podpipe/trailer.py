@@ -3,16 +3,44 @@ intro in pieces + open loop on a strong guest sentence before the logo), with ed
 intro split into verbatim sentence pieces; (3) timing + edge check of the trailer variants listed in
 episode.yaml `trailer.variants` (text only, nothing is cut). The ranking is a heuristic; the agent picks."""
 from __future__ import annotations
-import json, re
+import json, os, re
 import numpy as np
 from .common import Config, run_stage, log, tc, load_result, ensure_cache, load_f32, frame_db, active_gate, CACHE_SR
 
-FILLERS = {"und", "also", "ja", "genau", "ähm", "äh", "ehm", "so", "aber", "weil", "dann", "oder", "eben", "mhm", "hm", "nee", "nein"}
-# generic emotional hook words (German + English); extend per show/episode via `trailer.hook_words`
-HOOK = ["angst", "druck", "nie ", "immer", "plötzlich", "ehrlich", "verletzlich", "mut", "kontrolle", "perfekt", "wut",
-        "tränen", "frei", "liebe", "beziehung", "grenze", "spür", "tabu", "selbst", "verbot", "gefühl", "neugier", "erlaubt",
-        "darf", "falsch", "richtig", "schön", "lebendig", "verrückt", "geheimnis", "scheitern", "erfolg", "wahrheit",
-        "never", "always", "suddenly", "honest", "fear", "secret", "truth", "failure", "free", "love", "wrong", "crazy"]
+# lead-in fillers trimmed from the head of a bite, per language (hesitations are always trimmed)
+HESITATIONS = {"äh", "ähm", "ehm", "öhm", "hm", "mhm", "mm", "um", "uh", "uhm", "er", "erm", "ah", "eh"}
+FILLERS_BY_LANG = {
+    "de": {"und", "also", "ja", "genau", "so", "aber", "weil", "dann", "oder", "eben", "nee", "nein", "naja", "quasi", "halt"},
+    "en": {"and", "so", "but", "well", "yeah", "yes", "okay", "ok", "right", "like", "because", "then", "or", "basically",
+           "actually", "just", "oh", "no", "anyway"},
+}
+# generic emotional hook words per language; extend per show/episode via `trailer.hook_words`
+HOOK_BY_LANG = {
+    "de": ["angst", "druck", "nie ", "immer", "plötzlich", "ehrlich", "verletzlich", "mut", "kontrolle", "perfekt", "wut",
+           "tränen", "frei", "liebe", "beziehung", "grenze", "spür", "tabu", "selbst", "verbot", "gefühl", "neugier", "erlaubt",
+           "darf", "falsch", "richtig", "schön", "lebendig", "verrückt", "geheimnis", "scheitern", "erfolg", "wahrheit"],
+    "en": ["never", "always", "suddenly", "honest", "fear", "scared", "secret", "truth", "failure", "failed", "free", "love",
+           "wrong", "crazy", "shame", "pressure", "control", "perfect", "anger", "tears", "brave", "courage", "vulnerable",
+           "boundary", "taboo", "nobody", "everything", "changed my life", "turning point", "the moment", "money", "lost",
+           "broke", "quit", "risk", "mistake", "regret", "proud", "afraid", "alive", "power"],
+}
+# open loops: a sentence that makes the viewer want the rest (question, contrast, cliffhanger)
+OPEN_LOOP_BY_LANG = {
+    "de": ["aber dann", "und dann", "plötzlich", "das war der moment", "niemand", "bis ich", "was keiner", "die wahrheit ist",
+           "ich hätte nie", "weisst du was", "weißt du was"],
+    "en": ["but then", "and then", "suddenly", "that's when", "that was the moment", "nobody", "until i", "what no one",
+           "the truth is", "i never thought", "here's the thing", "you know what", "turns out"],
+}
+FILLERS = HESITATIONS | FILLERS_BY_LANG["de"]          # backwards-compatible default (German)
+HOOK = HOOK_BY_LANG["de"] + HOOK_BY_LANG["en"]
+
+
+def lang_lists(lang: str):
+    """(fillers, hooks, open-loop cues) for a Whisper language code; unknown languages get English + German."""
+    if lang in FILLERS_BY_LANG:
+        return HESITATIONS | FILLERS_BY_LANG[lang], HOOK_BY_LANG[lang], OPEN_LOOP_BY_LANG[lang]
+    return (HESITATIONS | FILLERS_BY_LANG["en"] | FILLERS_BY_LANG["de"], HOOK_BY_LANG["en"] + HOOK_BY_LANG["de"],
+            OPEN_LOOP_BY_LANG["en"] + OPEN_LOOP_BY_LANG["de"])
 H_FRAME = 0.01   # 10 ms energy frames for edges
 
 
@@ -48,8 +76,10 @@ class Edges:
         self.gate = {k: active_gate(frame_db(load_f32(c[k]), CACHE_SR // 10)) for k in ("guest", "host")}
 
     def level(self, who, a, b):
-        i0, i1 = int(a / H_FRAME), max(int(b / H_FRAME), int(a / H_FRAME) + 1)
-        return float(np.max(self.e[who][i0:i1]))
+        e = self.e[who]
+        i0 = min(max(0, int(a / H_FRAME)), len(e) - 1)
+        i1 = min(len(e), max(int(b / H_FRAME), i0 + 1))
+        return float(np.max(e[i0:i1])) if i1 > i0 else -120.0       # window past the end of the recording
 
     def check(self, who, a, b, allw, pad=0.12):
         """edge report for a bite of `who` from word start a to word end b."""
@@ -75,6 +105,7 @@ class Edges:
 
 
 def candidates(cfg, tp, T, edges, t_in, t_out):
+    fillers, hook_list, loops = lang_lists(cfg.get("language", default="de"))
     allw = _words(T)
     gw = [w for w in allw if w["spk"] == "guest" and t_in <= w["s"] <= t_out]
     S = sentences(gw)
@@ -89,7 +120,7 @@ def candidates(cfg, tp, T, edges, t_in, t_out):
                 break
             # optional filler lead-in trim
             lead = []
-            while ws and ws[0]["w"].lower().strip(",.") in FILLERS and len(ws) > 3:
+            while ws and ws[0]["w"].lower().strip(",.…") in fillers and len(ws) > 3:
                 lead.append(ws.pop(0)["w"])
             a, b = ws[0]["s"], ws[-1]["e"]
             d = b - a
@@ -97,7 +128,8 @@ def candidates(cfg, tp, T, edges, t_in, t_out):
                 continue
             text = " ".join(w["w"] for w in ws)
             low = " " + text.lower() + " "
-            hooks = sorted({h.strip() for h in HOOK + [str(x).lower() for x in (tp.get("hook_words") or [])] if h in low})
+            hooks = sorted({h.strip() for h in hook_list + [str(x).lower() for x in (tp.get("hook_words") or [])] if h in low})
+            open_loop = text.rstrip().endswith("?") or any(" " + c in low for c in loops)
             gaps = [round(y["s"] - x["e"], 2) for x, y in zip(ws[:-1], ws[1:]) if y["s"] - x["e"] >= 0.3]
             ed = edges.check("guest", a, b, allw)
             i0, i1 = int(a / H_FRAME), int(b / H_FRAME)
@@ -108,9 +140,10 @@ def candidates(cfg, tp, T, edges, t_in, t_out):
             fit = 1.0 if 3 <= d <= 8 else (0.6 if d <= 11 else 0.3)
             complete = bool(re.search(r"[.!?]$", ws[-1]["w"]))
             score = (fit * 2 + min(len(hooks), 4) * 0.8 + (0.8 if complete else 0) + min(dyn, 20) / 10
-                     + (conf - 0.8) * 3 + (1.0 if ed["clean"] else -0.6 * len(ed["issues"])) - (0.3 if lead else 0))
+                     + (conf - 0.8) * 3 + (1.0 if ed["clean"] else -0.6 * len(ed["issues"])) - (0.3 if lead else 0)
+                     + (0.6 if open_loop else 0))
             cands.append({"a": round(a, 2), "b": round(b, 2), "dur_s": round(d, 2), "text": text, "lead_trim": " ".join(lead),
-                          "hooks": hooks, "dyn_db": round(dyn, 1), "conf": round(conf, 2), "complete": complete,
+                          "hooks": hooks, "open_loop": open_loop, "dyn_db": round(dyn, 1), "conf": round(conf, 2), "complete": complete,
                           "internal_pauses": gaps, "edges": ed, "score": round(score, 2)})
     cands.sort(key=lambda c: -c["score"])
     picked = []
@@ -162,12 +195,16 @@ def resolve_pick(pk, words):
 
 def _run(cfg: Config, tp: dict):
     T = json.load(open(cfg.outp("transcript_conversation.json"), encoding="utf8"))["segments"]
-    TI = json.load(open(cfg.outp("transcript_intro.json"), encoding="utf8"))["segments"]
+    has_intro = has_intro_session(cfg)
+    TI = json.load(open(cfg.outp("transcript_intro.json"), encoding="utf8"))["segments"] if has_intro else []
     cam = load_result(cfg, "camplan")
+    if not cam:
+        raise SystemExit("trailer needs the camplan stage first (podpipe camplan episode.yaml)")
     t_in, t_out = cam["body_in_mix_s"], cam["body_out_mix_s"]
     E = Edges(cfg, "conversation")
     C = candidates(cfg, tp, T, E, t_in, t_out)
-    H = host_pieces(cfg, TI, Edges(cfg, "intro"))
+    EI = Edges(cfg, "intro") if has_intro else None
+    H = host_pieces(cfg, TI, EI) if has_intro else []
     res = {"body": [t_in, t_out], "candidates": C, "host_pieces": H, "variants": {}}
     lines = [f"# trailer candidates {cfg.raw.get('episode', '')} (guest bites, ranked heuristic; mix time conversation). Body {tc(t_in)}-{tc(t_out)}",
              "# id score mix-tc dur | edges | text   (lead-trim = filler cut at head; pauses>=0.3s get trimmed to 0.2s)"]
@@ -175,7 +212,8 @@ def _run(cfg: Config, tp: dict):
         ed = "clean" if c["edges"]["clean"] else "; ".join(c["edges"]["issues"])
         lines.append(f"{c['id']} {c['score']:.1f} {tc(c['a'])}.{int(c['a'] % 1 * 10)} {c['dur_s']:.1f}s | {ed} | "
                      + (f"[trim «{c['lead_trim']}»] " if c["lead_trim"] else "") + c["text"])
-    lines.append("\n# host intro pieces (MixPre-003 time, verbatim)")
+    lines.append("\n# host intro pieces (MixPre time of the intro take, verbatim)" if has_intro else
+                 "\n# no separate host-intro take in this episode (simple-cut path: trailer from guest bites only)")
     for h in H:
         ed = "clean" if h["edges"]["clean"] else "; ".join(h["edges"]["issues"])
         lines.append(f"{h['id']} {h['a']:.2f}-{h['b']:.2f} {h['dur_s']:.1f}s | {ed} | {h['text']}")
@@ -184,10 +222,11 @@ def _run(cfg: Config, tp: dict):
     # agent picks (phrase anchors in yaml) -> exact spans + edge check
     allw = _words(T)
     allwi = _words(TI)
-    EI = Edges(cfg, "intro")
     picks = []
     for pk in tp.get("picks") or []:
         intro = pk.get("session") == "intro"
+        if intro and not has_intro:
+            picks.append({"id": pk["id"], "error": "pick refers to the intro session, but this episode has none", "start": pk.get("start"), "end": pk.get("end")}); continue
         r = resolve_pick(pk, allwi if intro else allw)
         if r is None:
             picks.append({"id": pk["id"], "error": "anchor not found", "start": pk["start"], "end": pk["end"]}); continue
@@ -216,7 +255,9 @@ def _run(cfg: Config, tp: dict):
                 if who == "guest":
                     c["edges"] = E.check("guest", c["a"], c["b"], allw)
             else:
-                c = byid[it]
+                c = byid.get(it)
+                if c is None:
+                    items.append({"id": it, "dur_s": 0.0, "text": "", "clean": False, "issues": [f"unknown id {it}"]}); continue
             gaps = [g for g in c.get("internal_pauses", []) if g >= 0.3]
             d = (c["b"] - c["a"]) - sum(g - 0.2 for g in gaps) + 0.2   # + head/tail air (~0.1 s each)
             items.append({"id": c["id"], "dur_s": round(d, 2), "text": c.get("text", ""), "clean": c.get("edges", {}).get("clean", True),
@@ -230,7 +271,9 @@ def _run(cfg: Config, tp: dict):
         bad = [x for x in v["items"] if not x["clean"]]
         if bad:
             L.append("    edge issues: " + "; ".join(f"{x['id']}: {', '.join(x['issues'])}" for x in bad))
-    flags = [f"pick {r['id']}: anchor not found" for r in picks if "error" in r]
+    flags = [f"pick {r['id']}: {r['error']}" for r in picks if "error" in r]
+    if not has_intro:
+        flags.append("no host-intro take: host intro pieces skipped (simple cut, or record the host intro and add it as session 'intro')")
     for vn, v in res["variants"].items():
         if not 42 <= v["total_s"] <= 52:
             flags.append(f"variant {vn} is {v['total_s']:.1f} s (target 45-50 s)")
@@ -240,7 +283,14 @@ def _run(cfg: Config, tp: dict):
     return res, L
 
 
+def has_intro_session(cfg) -> bool:
+    s = cfg.sessions.get("intro") or {}
+    return bool(s.get("mixpre")) and os.path.exists(cfg.outp("transcript_intro.json"))
+
+
 def run(cfg: Config, force=False):
     tp = cfg.get("trailer", default={}) or {}
-    ins = [cfg.outp("transcript_conversation.json"), cfg.outp("transcript_intro.json"), cfg.outp("camplan.json")]
+    ins = [cfg.outp("transcript_conversation.json"), cfg.outp("camplan.json")]
+    if has_intro_session(cfg):
+        ins.append(cfg.outp("transcript_intro.json"))
     run_stage(cfg, "trailer", lambda: _run(cfg, tp), {"t": tp}, ins, force)

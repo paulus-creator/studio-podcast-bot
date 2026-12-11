@@ -1,37 +1,47 @@
 # <PodcastRoot>/Default Project Assets/show.yaml
-# Written once by the onboarding skill; podpipe loads it automatically for every episode folder in <PodcastRoot>.
-# Anything set here can be overridden per episode in episode.yaml (episode wins). Fictional example values.
+# Written once by the onboarding skill (yaml.safe_dump, so any name/quote/colon is safe); podpipe loads it
+# automatically for every episode folder in <PodcastRoot>. Anything here can be overridden per episode in
+# episode.yaml (episode wins). Fictional example values. Full brand guide (if any): BRAND_BRIEF.md next to this file.
 show:
-  name: Studio Gespräche           # show name (Whisper prompt, copy header)
+  name: Studio Gespräche           # show name (Whisper prompt, copy header, generated logo title card)
   host: Alex Muster                # host name as it should be spelled
-  language: de                     # Whisper language code (de, en, fr, ...)
-  swiss_orthography: true          # true = Swiss spelling, every «ß» becomes «ss» in transcripts, captions and copy
-  locale: de-CH                    # labels in the distribution copy (de*, else English)
+  language: de                     # de | en | fr ... (also accepted: de-CH, en-US, English, Deutsch -> normalized)
+  swiss_orthography: true          # true = Swiss spelling: every «ß» becomes «ss» (transcripts, captions, copy)
+  locale: de-CH                    # optional; copy labels follow show.language when empty
   glossary:                        # names/terms Whisper should spell right (show-wide; guests go into episode.yaml)
     - Studio Gespräche
     - Alex Muster
 brand:
-  accent: "#E0457B"                # thumbnails, accent lines
+  accent: "#E0457B"                # thumbnails, accent lines, title card (3- or 6-digit hex)
   caption_color: "#F2C14E"         # KINETIK trailer captions
 fonts:                             # paths relative to this folder or absolute; empty = bundled OFL fonts
   serif: ""                        # default: Instrument Serif Italic (lower third line 1, editorial captions)
   sans: ""                         # default: Inter Tight (lower third line 2, captions)
-  display: ""                      # default: Anton (thumbnail headlines)
+  display: ""                      # default: Anton (thumbnail headlines, generated title card)
 intro:
-  logo_src: LOGO_ANIMATION.mov     # logo sting placed after the cold open; relative to this folder; empty = no logo
+  logo_src: LOGO_ANIMATION.mov     # logo sting after the trailer (relative to this folder). .mov/.mp4 = its real
+                                   # length is used; .png/.jpg = 2.5 s still; empty = generated 2.5 s title card
 audio:
   target_lufs: -12.2               # final master loudness (LUFS-I, stereo)
-  auphonic_target_lufs: -15        # Auphonic multitrack loudness target (mono master)
+  auphonic_target_lufs: -15        # Auphonic multitrack loudness target
   max_true_peak: -1.0              # dBTP ceiling
-  mixpre_guest_channel: 3          # MixPre input of the guest mic
-  mixpre_host_channel: 4           # MixPre input of the host mic
+  # MixPre poly-WAV FILE channels (1-based): ch1-2 = L/R stereo mix, ch3 = physical Input 1, ch4 = Input 2, ...
+  # `podpipe init` measures every channel and suggests the right numbers if these are wrong.
+  mixpre_guest_channel: 3          # WAV file channel of the guest mic (= MixPre Input 1)
+  mixpre_host_channel: 4           # WAV file channel of the host mic (= MixPre Input 2)
 video:
-  fps: 25                          # YoloBox project frame rate
+  fps: 25                          # only a default: init reads the real rate (23.976 ... 60) from the footage
+  resolution: [3840, 2160]         # default; init reads the real resolution
+  camera_patterns:                 # how the camera FILES are named (regex with (?P<ts>...) or glob like CAM1_*.mp4)
+    wide: '^wide-all-(?P<ts>\d{8}-\d{6})\.mp4$'          # YoloBox default names
+    guest: '^guest-medium-(?P<ts>\d{8}-\d{6})\.mp4$'
+    host: '^host-medium-(?P<ts>\d{8}-\d{6})\.mp4$'
+  camera_subjects: {}              # which person each camera file shows, e.g. {guest: host, host: guest} if swapped
 tools:                             # empty values = macOS auto-detection
   resolve_dir: ""                  # DaVinci Resolve Developer/Scripting folder
   homebrew_bin: ""                 # /opt/homebrew/bin (Apple silicon) or /usr/local/bin (Intel)
-  work_dir: ~/podpipe_work         # scratch for Auphonic stems (outside the podcast drive)
+  work_dir: ~/podpipe_work         # scratch for Auphonic stems (internal SSD is fine)
 music:
   provider: incompetech            # artlist | audiio | incompetech | manual (Mixkit / YouTube Audio Library)
 thumbnails:
-  upscaler: none                   # higgsfield | none (built-in 1280x720 is enough for YouTube)
+  upscaler: none                   # higgsfield | none (built-in 1920x1080 / 1280x720 is enough for YouTube)

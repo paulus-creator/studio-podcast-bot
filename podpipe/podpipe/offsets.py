@@ -88,6 +88,9 @@ def verify_visual(cfg, sess_name, s, tables, cams_cfg, points, win_s):
     vids = s["videos"]
     regions = cfg.get("cameras", "wide_regions", default={}) or {}
     res = []
+    if "wide" not in vids or "cam_wide" not in tables:
+        log(f"visual check {sess_name}: no wide camera -> skipped")
+        return res
     for T in points:
         ref = tables.get("cam_wide") or next(iter(tables.values()))
         v = T + off_at(ref, T)
@@ -112,10 +115,10 @@ def _run(cfg: Config, op: dict):
     sync = load_result(cfg, "sync")
     cams_cfg = cfg.get("cameras", "subjects", default={}) or {}
     res, L, flags = {"convention": "video_s = mix_s + offset(mix_s); src_frame = round(video_s * fps)", "sessions": {}}, [], []
-    L.append(f"# offsets {cfg.raw['episode']} (video = mix + offset; {cfg.fps} fps; 1 frame = {1000 / cfg.fps:.0f} ms)")
+    L.append(f"# offsets {cfg.raw['episode']} (video = mix + offset; {cfg.fps_label} fps; 1 frame = {1000 / cfg.fps:.1f} ms)")
     L.append("cameras: " + ", ".join(f"{k}-file shows {v.get('shows')}" for k, v in cams_cfg.items()))
     for nm, s in cfg.sessions.items():
-        ss = sync["sessions"].get(nm)
+        ss = (sync or {}).get("sessions", {}).get(nm)
         if not ss:
             continue
         dur = ss["mix_duration_s"]
@@ -124,11 +127,15 @@ def _run(cfg: Config, op: dict):
         for cam in (s.get("videos") or {}):
             key = f"cam_{cam}"
             if key not in tables:
-                src = (op.get("assume_from") or {}).get(cam, "wide")
-                if f"cam_{src}" in tables:
-                    tables[key] = [dict(r) for r in tables[f"cam_{src}"]]
-                    assumed[key] = f"cam_{src}"
+                src = (op.get("assume_from") or {}).get(cam) or ("wide" if "cam_wide" in tables else
+                                                                  next((k[4:] for k in tables if k.startswith("cam_")), "program"))
+                tk = f"cam_{src}" if f"cam_{src}" in tables else ("program" if src == "program" and "program" in tables else None)
+                if tk:
+                    tables[key] = [dict(r) for r in tables[tk]]
+                    assumed[key] = tk
                     flags.append(f"{nm}/{key}: no audio sync, table ASSUMED = {src} (YoloBox single clock)")
+                else:
+                    flags.append(f"{nm}/{key}: no offset table at all (no camera of this take could be synced)")
         vt = ((op.get("video_table") or {}).get(nm) or {})
         audio_only = {}
         for cam, src in vt.items():

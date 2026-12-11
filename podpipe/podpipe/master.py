@@ -8,11 +8,16 @@
 5. The Resolve render moves to <out>/_intermediate_resolve_render/ (never deleted).
 6. QC frames (caption end, logo cut, lower third, body) + sheet.
 Config `master:` in episode.yaml (all optional): timeline, kbps, profile, width, height, fps, target_lufs, tp_ceiling_db,
-aac_kbps, lufs_tol, out_suffix, sync_points, body_frames."""
+aac_kbps, lufs_tol, out_suffix, sync_points, body_frames, require_resolve_settings.
+Defaults: H.264 High, 26 Mbps (YouTube/Spotify 4K sweet spot 25-28), resolution and frame rate of the episode
+(probed by init: show.yaml video.*). A rejected render format/setting aborts (never a silent default render).
+Disk preflight: ~2x the expected master size must be free before rendering."""
 from __future__ import annotations
 import glob, json, os, re, shutil, subprocess, sys, time
 import numpy as np
-from .common import Config, run_stage, log, load_result, ffprobe, tc, write_json, load_font, SHOW_DEFAULTS
+from fractions import Fraction
+from .common import (Config, run_stage, log, load_result, ffprobe, tc, write_json, load_font, SHOW_DEFAULTS, parse_fps,
+                     require_free_space, check_mounted)
 from .build_timeline import names
 
 SR = 48000
@@ -60,6 +65,26 @@ def frame_md5(path, t):
     return r.stdout.strip()
 
 
+def _expected_duration(cfg) -> float:
+    """Seconds of the finished episode (Auphonic mix length, else the conversation MixPre file), fallback 2 h."""
+    import soundfile as sf
+    ip = cfg.get("intro", default={}) or {}
+    af = (ip.get("audio_files") or {}).get(ip.get("audio_version", "v1")) or {}
+    cands = [cfg.p(af["mix"])] if af.get("mix") else []
+    s = (cfg.sessions or {}).get("conversation") or {}
+    if s.get("mixpre"):
+        cands.append(cfg.p(s["mixpre"]))
+    for c in cands:
+        try:
+            return float(sf.info(c).duration) + 90
+        except Exception:
+            try:
+                return float(ffprobe(c)["format"]["duration"]) + 90
+            except Exception:
+                pass
+    return 7200.0
+
+
 def _run(cfg: Config, mp: dict, force: bool):
     fps = cfg.fps
     project, tl_default, *_ = names(cfg)
@@ -78,15 +103,22 @@ def _run(cfg: Config, mp: dict, force: bool):
     raw = os.path.join(out_dir, raw_name + ".mov")
     raw_moved = os.path.join(inter, raw_name + ".mov")
     final = os.path.join(out_dir, mp.get("out_name", f"{tl_name}.mp4"))
-    W, H, kb = int(mp.get("width", 3840)), int(mp.get("height", 2160)), int(mp.get("kbps", 18000))
+    W, H = int(mp.get("width", cfg.resolution[0])), int(mp.get("height", cfg.resolution[1]))
+    kb = int(mp.get("kbps", 26000))
+    out_fps = parse_fps(mp.get("fps", cfg.fps_frac))
+    check_mounted(out_dir)
+    if not (prev.get("render") and os.path.exists(raw)):
+        est_s = _expected_duration(cfg)
+        need = est_s * ((kb + 48000 * 24 * 2 / 1000) * 1000 / 8) * 2 / 1e9 + 2
+        require_free_space(out_dir, need, f"the master render (~{est_s / 60:.0f} min at {kb / 1000:.0f} Mbps)")
     # ---- 1. render (resume-safe)
     if os.path.exists(raw_moved) and not os.path.exists(raw):
         raw = raw_moved
     rr = prev.get("render") if os.path.exists(raw) else None
     if not rr:
         job = {"project": project, "timeline": tl_name, "target_dir": out_dir, "name": raw_name, "format": "mov", "codec": "H264", "poll_s": 30, "mark": mp.get("mark"),
-               "settings": {"ExportVideo": True, "ExportAudio": True, "FormatWidth": W, "FormatHeight": H, "FrameRate": int(mp.get("fps", fps)),
-                            "VideoQuality": kb, "EncodingProfile": mp.get("profile", "Main"), "AudioCodec": "lpcm", "AudioBitDepth": 24,
+               "settings": {"ExportVideo": True, "ExportAudio": True, "FormatWidth": W, "FormatHeight": H, "FrameRate": float(out_fps) if out_fps.denominator != 1 else int(out_fps),
+                            "VideoQuality": kb, "EncodingProfile": mp.get("profile", "High"), "AudioCodec": "lpcm", "AudioBitDepth": 24,
                             "AudioSampleRate": SR}}
         jp, rp = os.path.join(work, "render_job.json"), os.path.join(work, "render_result.json")
         json.dump(job, open(jp, "w"), indent=1)
@@ -97,6 +129,9 @@ def _run(cfg: Config, mp: dict, force: bool):
         if pr.returncode != 0 or not os.path.exists(rp):
             raise SystemExit("render failed:\n" + (pr.stdout + pr.stderr)[-1500:])
         rr = json.load(open(rp))
+        if not (rr.get("format_ok") and rr.get("settings_ok")) and mp.get("require_resolve_settings", True):
+            raise SystemExit(f"Resolve rejected render format/settings (format_ok={rr.get('format_ok')}, settings_ok={rr.get('settings_ok')}); "
+                             "nothing delivered. Check Resolve Studio version and master.* settings.")
         if rr["status"].get("JobStatus") != "Complete":
             raise SystemExit(f"render not complete: {rr['status']}")
         write_json(partial, {"render": rr, "out_dir": out_dir, "timeline": tl_name})
@@ -162,7 +197,11 @@ def _run(cfg: Config, mp: dict, force: bool):
     if fin["TP"] > ceil_db: probs.append(f"true peak {fin['TP']} > {ceil_db}")
     if max(abs(x) for x in lags) > 1.0 or max(lags) - min(lags) > 1.0: probs.append(f"audio lag/drift {lags} ms")
     if not all(s["video_frame_identical"] for s in sync): probs.append("video frames differ from Resolve render")
-    if (spec["w"], spec["h"]) != (W, H) or spec["fps"] != f"{int(mp.get('fps', fps))}/1": probs.append(f"spec {spec}")
+    try:
+        fps_match = abs(float(Fraction(spec["fps"])) - float(out_fps)) < 0.01
+    except (ValueError, ZeroDivisionError):
+        fps_match = False
+    if (spec["w"], spec["h"]) != (W, H) or not fps_match: probs.append(f"spec {spec} (expected {W}x{H} @ {float(out_fps):.3f})")
     if tl_f and nb and nb != tl_f: probs.append(f"frames {nb} != timeline {tl_f}")
     if tl_f and abs(dur - tl_f / fps) > 0.05: probs.append(f"duration {dur} != {tl_f / fps}")
     # ---- 5. move the unlimited render out of the way (only after verification)

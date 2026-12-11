@@ -8,15 +8,16 @@ A/V sync measurement (camera's own audio vs timeline master, GCC-PHAT) before an
 Config: episode.yaml `timeline:` (see examples/001_episode.yaml). Existing timeline of the same name is never replaced:
 bump `timeline.version` for a new one."""
 from __future__ import annotations
-import json, math, os, re, subprocess, sys, time
+import json, math, os, re, subprocess, sys, time, unicodedata
 import numpy as np
-from .common import Config, run_stage, log, tc, load_result
+from .common import Config, run_stage, log, tc, load_result, fps_label
 
 DEFAULT_BINS = ["01_VIDEO/YOLOBOX", "02_AUDIO", "04_TIMELINES", "INTRO", "SEQUENZEN", "MUSIC"]
 
 
 def _slug(name):
-    n = name.upper().replace("Ä", "AE").replace("Ö", "OE").replace("Ü", "UE")
+    n = unicodedata.normalize("NFC", name).upper().replace("Ä", "AE").replace("Ö", "OE").replace("Ü", "UE").replace("ß", "SS")
+    n = unicodedata.normalize("NFKD", n).encode("ascii", "ignore").decode()      # René -> RENE, Çelik -> CELIK
     return re.sub(r"[^A-Z0-9]+", "_", n).strip("_")
 
 
@@ -54,8 +55,11 @@ def make_plan(cfg):
     stem_in = stem_map(cfg, "conversation", t_in)
     src_f = int(round(stem_in * fps))
     asp = {a["role"]: a for a in (T.get("audio") or [])}
-    I = load_result(cfg, "intro") if T.get("intro") else None
     ip = cfg.get("intro", default={}) or {}
+    if not asp:      # default: the Auphonic files listed under intro.audio_files (v1)
+        af = (ip.get("audio_files") or {}).get(T.get("audio_version") or ip.get("audio_version", "v1")) or {}
+        asp = {r: {"role": r, "file": af[k]} for r, k in (("guest", "guest"), ("host", "host"), ("master", "mix")) if af.get(k)}
+    I = load_result(cfg, "intro") if T.get("intro") else None
     if I:   # audio version of the episode follows the intro stage's choice (v1 / v2_deess)
         av = T.get("audio_version", I["audio_version"])
         files = ip["audio_files"][av]
@@ -67,7 +71,7 @@ def make_plan(cfg):
                                       ("master", "A3 MASTER_AUPHONIC", True, "mono")):
         a = asp.get(role)
         if not a:
-            raise SystemExit(f"timeline.audio needs an entry for role '{role}'")
+            raise SystemExit(f"no Auphonic file for '{role}': set intro.audio_files.v1 (mix/guest/host) or timeline.audio")
         pth = cfg.p(a["file"])
         media.append({"path": pth, "bin": T.get("audio_bin", "02_AUDIO")})
         tracks.append({"role": role, "name": a.get("name", label), "sub": a.get("sub", sub), "enabled": a.get("enabled", enabled),
@@ -83,13 +87,22 @@ def make_plan(cfg):
     if I:
         vitems, tracks, markers, overlays, vnames, total = with_intro(cfg, I, ip, T, vitems, tracks, markers, media, total, av)
         ntracks = len(vnames)
-    return {"project": project, "timeline": tl_name, "fps": fps, "resolution": T.get("resolution", [3840, 2160]),
+    res = [int(x) for x in T.get("resolution", cfg.resolution)]
+    return {"project": project, "timeline": tl_name, "fps": fps, "fps_label": cfg.fps_label, "fps_rational": cfg.fps_rational,
+            "resolution": res, "monitor_format": T.get("monitor_format") or monitor_format(res, cfg.fps_label),
             "bins": T.get("bins", DEFAULT_BINS), "timeline_bin": T.get("timeline_bin", "04_TIMELINES"),
             "video_tracks": ntracks, "video_track_name": vnames[0], "video_track_names": vnames, "media": media,
             "video_items": vitems, "overlay_items": overlays, "intro": bool(I),
             "audio_tracks": tracks, "markers": markers, "clip_colors": T.get("clip_colors", {"guest": "Blue", "host": "Orange", "wide": "Green"}),
             "launch": bool(T.get("launch", True)), "total_f": total, "stem_in_s": stem_in, "stem_in_f": src_f,
             "audio_start_residual_ms": round((src_f / fps - stem_in) * 1000, 1)}
+
+
+def monitor_format(res, label):
+    """Resolve video monitor format name, e.g. 'UHD 2160p 29.97', 'HD 1080p 25'."""
+    w, h = res
+    kind = "UHD 2160p" if h >= 2160 else ("HD 1080p" if h >= 1080 else "HD 720p")
+    return f"{kind} {label}"
 
 
 def with_intro(cfg, I, ip, T, vitems, tracks, markers, media, body_total, av):
@@ -107,7 +120,7 @@ def with_intro(cfg, I, ip, T, vitems, tracks, markers, media, body_total, av):
         pre.append({"id": f"T{k + 1}:{p['id']}", "tl_in_f": p["tl_in_f"], "dur_f": p["dur_f"], "path": p["video"], "src_in_f": p["src_in_f"],
                     "subject": p["who"], "cam": p["cam"], "reason": "trailer"})
     lg = I["logo"]
-    if lg.get("file"):          # no logo file -> the logo slot stays empty (flagged by the intro stage)
+    if lg.get("file") and lg.get("dur_f"):     # logo / generated title card; mode omit -> body follows the trailer directly
         add(lg["file"], "INTRO")
         pre.append({"id": "LOGO", "tl_in_f": lg["tl_in_f"], "dur_f": lg["dur_f"], "path": lg["file"], "src_in_f": 0, "subject": "logo", "cam": "logo", "reason": "logo"})
     body = [dict(v, tl_in_f=v["tl_in_f"] + B) for v in vitems]
@@ -201,8 +214,12 @@ def verify(plan, rb):
             bad.append(f"V{ov['track']} overlay {os.path.basename(ov['path'])} not as planned: {tr}")
     if len(rb["tracks"]["audio"]) != len(plan["audio_tracks"]):
         bad.append(f"audio track count {len(rb['tracks']['audio'])} != {len(plan['audio_tracks'])}")
-    if str(rb["fps"]) not in ("25", "25.0") or [int(x) for x in rb["res"]] != [3840, 2160]:
-        bad.append(f"timeline settings fps {rb['fps']} res {rb['res']}")
+    try:
+        fps_ok = abs(float(str(rb["fps"]).split()[0]) - float(plan["fps"])) < 0.01
+    except (TypeError, ValueError):
+        fps_ok = False
+    if not fps_ok or [int(x) for x in rb["res"]] != [int(x) for x in plan["resolution"]]:
+        bad.append(f"timeline settings fps {rb['fps']} res {rb['res']} (planned {plan.get('fps_label', plan['fps'])} {plan['resolution']})")
     ok["start_tc"] = rb["start_tc"]
     return ok, bad
 
@@ -228,7 +245,7 @@ def preview(rb, plan, f0, n, out, label):
         a = max(f0, s["start"]); b = min(f0 + n, s["end"])
         src = s["src_in"] + (a - s["start"])
         ins += ["-ss", f"{src / fps:.5f}", "-i", s["file"]]
-        fl.append(f"[{k}:v]trim=end_frame={b - a},setpts=PTS-STARTPTS,fps={fps},scale=1920:1080:flags=bicubic,setsar=1[v{k}]")
+        fl.append(f"[{k}:v]trim=end_frame={b - a},setpts=PTS-STARTPTS,fps={plan.get('fps_rational', fps)},scale=1920:1080:flags=bicubic,setsar=1[v{k}]")
     fl.append("".join(f"[v{k}]" for k in range(len(segs))) + f"concat=n={len(segs)}:v=1:a=0[vo]")
     ai = rb["tracks"]["audio"]["3"]["items"][0]
     a_src = ai["src_in"] + (f0 - ai["start"])
@@ -332,9 +349,9 @@ def _run(cfg: Config, force=False):
         for lab, c_mix in qcfg["previews"].items():
             f0 = int(round((float(c_mix) - 15 - t_in) * fps))
             out = os.path.join(odir, f"{plan['timeline']}-QC_{lab}_1080p.mp4")
-            ns = preview(rb, plan, f0, 30 * fps, out, lab)
+            ns = preview(rb, plan, f0, int(round(30 * fps)), out, lab)
             qc["previews"].append({"label": lab, "file": out, "mix_from": round(t_in + f0 / fps, 2), "mix_to": round(t_in + f0 / fps + 30, 2),
-                                   "tl_from": tc(f0 / fps, True), "segments": ns, "mb": round(os.path.getsize(out) / 1e6, 1)})
+                                   "tl_from": tc(f0 / fps, True, fps), "segments": ns, "mb": round(os.path.getsize(out) / 1e6, 1)})
         qc["lipsync"] = {}
         for lab, (a, b) in (qcfg.get("lipsync") or {}).items():
             r = avsync(rb, plan, int(round((float(a) - t_in) * fps)), int(round((float(b) - t_in) * fps)))

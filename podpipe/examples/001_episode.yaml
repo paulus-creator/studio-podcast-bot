@@ -1,59 +1,167 @@
-# Draft written by `podpipe init "<PodcastRoot>/001 MARA BEISPIEL"`, then checked by hand. Fictional example.
-# Only episode-specific fields live here; show name, host, language, MixPre channels, fps, fonts and brand come
-# from <PodcastRoot>/Default Project Assets/show.yaml (anything repeated here overrides the show value).
-episode: '001'
-title: 001 MARA BEISPIEL
-root: /Volumes/PODCAST_SSD/Studio Gespraeche/001 MARA BEISPIEL
-pipeline_dir: PROJECT/_pipeline
+# =====================================================================================================================
+# episode.yaml - FULL ANNOTATED REFERENCE (fictional example episode). One file per episode, written by
+#   podpipe.sh init "<PodcastRoot>/001 MARA BEISPIEL"      ->  <episode>/PROJECT/_pipeline/episode.yaml
+# init fills everything it can measure (files, cameras, fps, resolution, MixPre channels, guest name) and writes empty
+# skeleton blocks for the editorial decisions. Show-wide values (name, host, language, fonts, brand, channel map,
+# camera_patterns) live in <PodcastRoot>/Default Project Assets/show.yaml; a key repeated here overrides the show.
+# `podpipe.sh all episode.yaml` runs every stage that is ready and stops with a plain-language next step at each
+# decision point (1 trailer, Auphonic, 2 timeline review, 3 chapters, 4 copy, 5 thumbnails). Re-running never redoes
+# finished stages (fingerprints) and never touches the raw media.
+# Paths are relative to `root` unless absolute. All keys marked (opt) can be left out.
+# =====================================================================================================================
+episode: '001'                       # episode number (folder prefix)
+title: 001 MARA BEISPIEL             # folder name; used for project/timeline names
+root: ../..                          # episode folder RELATIVE to this file (survives drive renames / moving the folder)
+pipeline_dir: PROJECT/_pipeline      # where results (*.json, *.md, cache/) are written
+video:                               # measured by init from the conversation footage (ffprobe)
+  fps: 25                            # 23.976 | 24 | 25 | 29.97 (= 30000/1001) | 30 | 50 | 59.94 | 60
+  resolution: [3840, 2160]           # timeline + master resolution
+
+# ---------------------------------------------------------------------------------------------- people / glossary
 people:
   guest:
-    name: Mara Beispiel
-    role: Gast
+    name: Mara Beispiel              # spelled exactly as it should appear (lower third, copy, Whisper prompt)
+    role: Gast                       # (opt) free text
+    # mixpre_channel: 5              # (opt) only if init measured a different WAV channel than show.yaml says
+  # host: {mixpre_channel: 6}        # (opt) same for the host
 glossary:
-  names:
-  - Mara Beispiel
-  extra_prompt: ''
-  replace: {}
-sessions:
-  conversation:
-    videos:
+  names: [Mara Beispiel]             # names/terms for Whisper (show glossary is added automatically)
+  extra_prompt: ''                   # (opt) one sentence of context for Whisper
+  replace: {}                        # (opt) post-ASR fixes, e.g. {"Mara Bei Spiel": "Mara Beispiel"}
+
+# ---------------------------------------------------------------------------------------------- media (init)
+sessions:                            # one entry per YoloBox take that is used
+  conversation:                      # the longest take = the episode body
+    videos:                          # role -> camera file (roles: wide, guest, host; 2 or 1 camera also work)
       guest: 01_VIDEO/YOLOBOX/guest-medium-20270115-100012.mp4
       host: 01_VIDEO/YOLOBOX/host-medium-20270115-100012.mp4
       wide: 01_VIDEO/YOLOBOX/wide-all-20270115-100012.mp4
-    program_audio: 01_VIDEO/YOLOBOX/20270115-100011.aac
-    mixpre: 02_AUDIO/MixPre-001.WAV
+    program_audio: 01_VIDEO/YOLOBOX/20270115-100011.aac   # (opt) YoloBox program feed, used as sync reference
+    mixpre: 02_AUDIO/MixPre-001.WAV  # poly WAV with the ISO mic channels (matched by length)
     yolobox_timestamp: 20270115-100012
-  intro:
+  intro:                             # (opt) host-alone intro take >= 20 s; no intro take -> trailer from guest bites
     videos:
-      guest: 01_VIDEO/YOLOBOX/guest-medium-20270115-112530.mp4
       host: 01_VIDEO/YOLOBOX/host-medium-20270115-112530.mp4
       wide: 01_VIDEO/YOLOBOX/wide-all-20270115-112530.mp4
-    program_audio: 01_VIDEO/YOLOBOX/20270115-112530.aac
     mixpre: 02_AUDIO/MixPre-002.WAV
     yolobox_timestamp: 20270115-112530
-    only: host
-ignore: []
-sync:
+    only: host                       # only the host speaks in this take
+ignore: []                           # files init found but did not use
+unused_takes: {}                     # takes < 20 s (false starts) - listed, never used
+cameras:
+  subjects:                          # which person each camera FILE shows (wide = both). Verify with one still per
+    guest: {shows: guest}            # camera; if the YoloBox labels are swapped, write {guest: {shows: host}, ...}
+    host: {shows: host}
+    wide: {shows: both}
+  discovered_by: camera_patterns     # camera_patterns | keywords (keywords = guessed: CHECK the roles)
+
+# ---------------------------------------------------------------------------------------------- analysis (automatic)
+sync:                                # MixPre <-> camera offsets (windowed cross-correlation)
   win_s: 60
   step_s: 60
-  min_ncc: 0.35
-  step_threshold_ms: 20
-transcribe:
+  min_ncc: 0.35                      # windows below this correlation are ignored
+  step_threshold_ms: 20              # offset jumps above this split the table (dropped frames)
+transcribe:                          # faster-whisper on each ISO channel (CPU, int8)
   model: large-v3-turbo
   compute_type: int8
   beam_size: 5
   chunk_s: 600
   merge_margin_db: 0.0
   compare_no_prompt_max_s: 300
-analyse:
+  # cpu_threads: 8                   # (opt) default = all cores minus one
+analyse:                             # levels, pauses, hum, bleed per session
   frame_s: 0.1
   phrase_gap_s: 0.4
   phrase_min_s: 2.5
   outlier_db: 4.0
   pause_min_s: 2.5
   bleed_pctl: 10
+offsets: {}                          # (opt) verify_visual: true, visual_points: 5 (motion check of the offset table)
+
+# ---------------------------------------------------------------------------------------------- body + audio
+body:
+  in_word_s: null                    # body start (mix seconds). null = derived from the transcript (first sustained
+                                     # conversation); set a number to override
+  out_word_s: null                   # body end; null = end of the last word
+  # pre_s: 0.3                       # (opt) air before the first / after the last word
+  # post_s: 0.5
+audio:
+  layout:                            # what goes onto the Auphonic stems, in order (default: the whole conversation)
+    - session: conversation
+    # - {session: conversation, from: 12.5, to: 3605.0, mute: [host]}   # (opt) ranges / muted person
+    # - {gap_s: 1.0}
+  # target_speech_dbfs: -30          # (opt) stem gain target
+  # notch: {guest: [{f: 50, w: 2}]}  # (opt) hum notch
+  # auphonic: {denoiseamount: 6}     # (opt) Auphonic algorithm overrides for `podpipe.sh auphonic`
+  # auphonic_dir: 03_AUPHONIC        # (opt) where the Auphonic results are downloaded
+camplan: {}                          # (opt) multicam tuning: min_shot_s, max_shot_s, wide_every_s, wide_target_share,
+                                     # hyst_db, hold_s, backchannel_s, cut_delay_s ... (defaults are tuned)
+
+# ---------------------------------------------------------------------------------------------- DECISION 1: trailer
 trailer:
-  picks: []                         # filled after the trailer_candidates review (decision point 1)
-  hook_words: []                    # optional episode-specific hook words for the candidate ranking
-# Later stages are opt-in: add `audio:`, `intro:`, `captions:`, `timeline:`, `master:`, `chapters:`, `copy:`,
-# `thumb_stills:` sections when the episode reaches them (see the stage docstrings). `podpipe all` skips them until then.
+  picks:                             # bites chosen from trailer_candidates.md (phrase anchors -> exact word times)
+    - {id: G1, t: 812, who: guest, start: "ich habe damals", end: "nie wieder gemacht", why: "hook"}
+    - {id: G2, t: 2210, who: guest, start: "das Wichtigste ist", end: "einfach anfangen"}
+    - {id: H1, t: 5, who: host, session: intro, start: "willkommen bei", end: "heute zu Gast"}
+  variants:                          # one or more orderings of pick ids (8-40 s total works well)
+    A: [G1, G2, H1]
+  hook_words: []                     # (opt) extra words that rank a candidate higher
+  # min_s: 3, max_s: 14, n_candidates: 30   # (opt)
+
+# ---------------------------------------------------------------------------------------------- intro (trailer + logo)
+intro:
+  variant: A                         # which trailer.variants entry is built
+  drop: []                           # (opt) pick ids to leave out of the variant
+  audio_version: v1
+  audio_files:                       # filled after `podpipe.sh auphonic episode.yaml` (it prints this block)
+    v1:
+      mix: 03_AUPHONIC/Studio Gespraeche 001.wav
+      guest: 03_AUPHONIC/tracks/A1_GUEST_001.flac
+      host: 03_AUPHONIC/tracks/A2_HOST_001.flac
+  music:
+    file: MUSIC/Intro Track.mp3      # intro music (licensed library or `podpipe.sh music search` fallback)
+    bpm: null                        # (opt) null = estimated from the track
+    out: MUSIC/INTRO_MUSIC_CUT.wav   # rendered cut (plateau end lands on the logo cut)
+    # gain_db: -6                    # (opt)
+  logo: {}                           # (opt) {src: path} overrides show.yaml intro.logo_src; {mode: omit} = no logo,
+                                     # body follows the trailer directly; no logo file = generated title card
+  lower_third:
+    line1: Mara Beispiel             # guest name
+    line2: ''                        # (opt) one short descriptor
+    png: INTRO/LOWER_THIRD.png
+    mov: INTRO/LOWER_THIRD.mov
+    # at: body_first_guest           # (opt) appears on the guest's first shot in the body
+  xfade_f: 2                         # crossfade frames on every trailer cut
+
+captions: {}                         # KINETIK trailer captions (alpha ProRes). (opt) enabled: false, color, concept,
+                                     # max_words, phrases (manual overrides), side, scale
+
+# ---------------------------------------------------------------------------------------------- timeline (Resolve)
+timeline:
+  intro: true                        # false = simple cut: body only, no trailer/logo/intro (no host-intro needed)
+  version: 1                         # bump to build a new timeline next to the old one (nothing is deleted)
+  approved: false                    # DECISION 2: set true after reviewing the timeline in Resolve; master needs it
+  # audio: [{role: guest, file: ...}, ...]   # (opt) default = intro.audio_files.v1 (mix/guest/host)
+  # python: /usr/bin/python3         # (opt) python that can load Resolve's scripting library
+  # monitor_format: UHD 2160p 25     # (opt) default derived from resolution + fps
+
+master: {}                           # (opt) kbps (default 26000 = 26 Mbps H.264 High), target_lufs, tp_ceiling_db,
+                                     # aac_kbps, out_suffix. Resolution/fps follow `video:`. Disk space is checked first.
+
+# ---------------------------------------------------------------------------------------------- DECISIONS 3-5
+chapters:
+  items:                             # DECISION 3: chapter starts from paragraph_index_conversation.md
+    - {at: P012, title: "Wie alles begann"}
+    - {at: P048, title: "Der Wendepunkt"}
+    - {at: P090, title: "Was ich heute anders mache"}
+  first_title: Trailer & Intro       # (opt) chapter at 00:00
+copy:
+  source: PROJECT/_pipeline/copy_source.md   # DECISION 4: written as a skeleton (in show.language) when missing
+  spotify_target: [1800, 2200]
+  # music_credits: [MUSIC/Other.CREDIT.txt]  # (opt) extra credits; the selected intro music credit is automatic
+thumb_stills:
+  subject: guest                     # whose close-up camera
+  topics:                            # DECISION 5: 4-8 moments + headline (white / accent words)
+    - {key: anfangen, at: P048, headline: [["EINFACH", white], ["ANFANGEN", accent]]}
+    - {key: wendepunkt, at: P090, headline: [["DER", white], ["WENDEPUNKT", accent]]}
+  # pick: [anfangen]                 # (opt) manual choice, else best by score

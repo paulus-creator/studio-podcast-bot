@@ -12,7 +12,7 @@ Inputs: intro.json (pieces = shots, trailer audio), episode.yaml `captions:`.
 from __future__ import annotations
 import json, os, re, subprocess, sys, urllib.request
 import numpy as np
-from .common import Config, run_stage, log, load_result, to_ss, font_path
+from .common import Config, run_stage, log, load_result, to_ss, font_path, frames_to_samples, atomic_download, hex_str
 
 YUNET_URL = "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
 STOP = set("""ich du er sie es wir ihr uns mir dir mich dich sich der die das den dem des ein eine einen einem einer und oder aber auch
@@ -20,11 +20,16 @@ so sehr weil was wie wo da dann ist sind war hat haben kann können darf werden 
 von vom bei nach über unter immer mehr jetzt einfach wirklich ganz ja nein heute diese dieser dieses unsere unser ihre ihrer ihren
 genug""".split())
 WEAK = set("der die das den dem des ein eine einen einem einer in im an am auf für mit zu zum zur von vom bei nach über unter und oder ihr ihrer ihre unsere".split())
+STOP |= set("""i you he she it we they me him her us them my your his its our their the a an and or but also so very because what
+how where when then is are was were be been has have had can could may might will would shall should do does did not no in on at for
+with to of from by about into over under always more now just really quite yes yeah today this that these those there here
+like well okay oh enough""".split())
+WEAK |= set("the a an in on at for with to of from by into and or but my your his her our their its this that".split())
 JOINTS = ["beratung", "druck", "arbeit", "keit", "zeit", "massage", "nisse", "girl"]
 
 
 def _norm(w):
-    return re.sub(r"[^a-zäöüéèàß]", "", w.lower())
+    return "".join(ch for ch in w.lower() if ch.isalpha())
 
 
 def hyph(word, overrides):
@@ -54,10 +59,14 @@ def asr_words(audio, pieces, fps, cp, cfg):
     prompt = ", ".join(cfg.get("glossary", "names", default=[]) or [])
     out = {}
     for p in pieces:
-        a = p["tl_in_f"] * sr // fps; b = (p["tl_in_f"] + p["dur_f"]) * sr // fps
-        y = resample_poly(x[a:b], 1, 3).astype("float32") if sr == 48000 else x[a:b]
+        a = frames_to_samples(p["tl_in_f"], sr, fps); b = frames_to_samples(p["tl_in_f"] + p["dur_f"], sr, fps)
+        y = x[a:b] if x.ndim == 1 else x[a:b].mean(1)
+        if sr != 16000:
+            g = np.gcd(16000, sr)
+            y = resample_poly(y, 16000 // g, sr // g)
+        y = y.astype("float32")
         pad = np.zeros(8000, "float32")
-        segs, _ = model.transcribe(np.concatenate([pad, y, pad]), language=cfg.get("language", default="de"), beam_size=5,
+        segs, _ = model.transcribe(np.concatenate([pad, y, pad]), language=cfg.language, beam_size=5,
                                    word_timestamps=True, condition_on_previous_text=False, initial_prompt=prompt or None)
         t0 = p["tl_in_f"] / fps - 0.5
         ws = [{"w": w.word.strip(), "s": round(t0 + w.start, 3), "e": round(t0 + w.end, 3)} for s in segs for w in s.words]
@@ -110,7 +119,7 @@ def phrases(words_by_piece, pieces, cp, fps, out_end):
     cuts = [p["tl_in_f"] / fps for p in pieces] + [(pieces[-1]["tl_in_f"] + pieces[-1]["dur_f"]) / fps]
     PH = []
     for sh, p in enumerate(pieces):
-        ws = [w for w in words_by_piece[p["id"]] if _norm(w["w"]) not in ("äh", "ähm", "hm", "mhm")]
+        ws = [w for w in words_by_piece[p["id"]] if _norm(w["w"]) not in ("äh", "ähm", "hm", "mhm", "uh", "um", "uhm", "erm", "er", "mm")]
         groups = []
         if p["id"] in over:      # manual: list of display strings with *emph*, consumed in word order
             pos = 0
@@ -186,8 +195,7 @@ def _run(cfg: Config, cp: dict):
     out_end = logo - int(cp.get("clear_before_logo_f", 2)) / fps
     W = asr_words(R["trailer_audio"]["mix"], pieces, fps, cp, cfg)
     mp = cfg.outp("cache/yunet.onnx")
-    if not os.path.exists(mp):
-        urllib.request.urlretrieve(YUNET_URL, mp)
+    atomic_download(YUNET_URL, mp, timeout=120, min_bytes=100_000)
     FD = faces(pieces, mp)
     hair = cp.get("hair", {"guest": 0.55, "host": 0.45})
     sides = cp.get("side", {}) or {}
@@ -201,15 +209,17 @@ def _run(cfg: Config, cp: dict):
             sd = "right" if (1920 - b[2]) > b[0] else "left"
         side.append(sd)
     PH, cuts = phrases(W, pieces, cp, fps, out_end)
-    spec = {"fps": fps, "cuts": cuts, "logo": logo, "out_end": out_end, "spk": spk, "side": side, "hair": hr,
+    spec = {"fps": fps, "fps_rational": cfg.fps_rational, "size": list(cfg.resolution), "cuts": cuts, "logo": logo, "out_end": out_end, "spk": spk, "side": side, "hair": hr,
             "faces": fb, "phrases": PH}
     spath = cfg.outp("captions_spec.json")
     json.dump(spec, open(spath, "w", encoding="utf8"), ensure_ascii=False, indent=1)
-    acc = str(cp.get("color") or cfg.get("brand", "caption_color", default=None) or cfg.get("brand", "accent", default="#E0457B")).lstrip("#")
+    acc = str(cp.get("color") or cfg.get("brand", "caption_color", default=None) or cfg.get("brand", "accent", default="#E0457B"))
+    acc = hex_str(acc)
     out = cfg.p(cp.get("out", "INTRO/CAPTIONS_KINETIK_4K_alpha.mov")).replace("{T}", f"{T / fps:.2f}")
     qcp = cfg.outp("captions_qc.json")
-    env = dict(os.environ, CAPSPEC=spath, CAPACCENT=acc, CAPSCALE=str(cp.get("scale", 2)), CAPQC=qcp,
-               CAPFONT_SERIF=font_path(cfg, "serif"), CAPFONT_SANS=font_path(cfg, "sans"))
+    env = dict(os.environ, CAPSPEC=spath, CAPACCENT=acc, CAPSCALE=str(cp.get("scale") or max(1, round(cfg.resolution[1] / 1080))), CAPQC=qcp,
+               CAPFONT_SERIF=font_path(cfg, "serif"), CAPFONT_SANS=font_path(cfg, "sans"),
+               CAPFONT_DISPLAY=font_path(cfg, "display"))
     kit = os.path.join(os.path.dirname(__file__), "capkit")
     r = subprocess.run([sys.executable, os.path.join(kit, "render.py"), cp.get("concept", "A"), "alpha", "0", f"{T / fps:.3f}", out],
                        cwd=kit, env=env, capture_output=True, text=True)
@@ -236,7 +246,8 @@ def _run(cfg: Config, cp: dict):
 
 
 def run(cfg: Config, force=False):
-    cp = cfg.get("captions", default=None)
-    if not cp:
-        raise SystemExit("episode.yaml needs a `captions:` section")
+    cp = cfg.get("captions", default={})
+    if cp is False or (isinstance(cp, dict) and cp.get("enabled") is False):
+        raise SystemExit("captions disabled in episode.yaml (captions.enabled: false)")
+    cp = cp or {}
     run_stage(cfg, "captions", lambda: _run(cfg, cp), cp, [cfg.outp("intro.json")], force)

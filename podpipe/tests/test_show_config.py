@@ -13,6 +13,7 @@ try:
     os.makedirs(ep_dir)
     ep = yaml.safe_load(open(os.path.join(EX, "001_episode.yaml"), encoding="utf8"))
     ep["root"] = os.path.join(root, "001 MARA BEISPIEL")
+    ep.pop("intro")                      # test the show-level intro.logo_src fallback
     p = os.path.join(ep_dir, "episode.yaml")
     yaml.safe_dump(ep, open(p, "w", encoding="utf8"), allow_unicode=True)
     c = Config(p)
@@ -26,7 +27,8 @@ try:
     open(os.path.join(root, "Default Project Assets", "LOGO_ANIMATION.mov"), "wb").close()
     assert c.show_asset(c.get("intro", "logo_src")).endswith("LOGO_ANIMATION.mov")
     assert all(os.path.exists(font_path(c, k)) for k in ("serif", "sans", "display"))
-    ep.update({"fps": 30, "show": {"swiss_orthography": False}, "people": {"guest": {"name": "Mara Beispiel"}, "host": {"name": "Co Host"}}})
+    ep["video"]["fps"] = 30
+    ep.update({"show": {"swiss_orthography": False}, "people": {"guest": {"name": "Mara Beispiel"}, "host": {"name": "Co Host"}}})
     yaml.safe_dump(ep, open(p, "w", encoding="utf8"), allow_unicode=True)
     c2 = Config(p)
     assert c2.fps == 30 and c2.swiss is False and c2.name("host") == "Co Host" and c2.get("show", "name") == "Studio Gespräche"

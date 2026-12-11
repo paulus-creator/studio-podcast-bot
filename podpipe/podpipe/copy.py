@@ -10,17 +10,94 @@ from __future__ import annotations
 import glob, os, re, subprocess, time
 from .common import Config, run_stage, log, load_result, tc
 
+SKELETON = {
+    "de": """## NOTES
+- (offene Punkte für die Freigabe)
+
+## TITLES
+1. 
+2. 
+3. 
+
+## RECOMMENDATION
+Empfehlung: Titel 1, weil …
+
+## YOUTUBE
+(2-3 Sätze Hook: worum geht es, warum jetzt hören)
+
+{{CHAPTERS}}
+
+{{LINKS}}
+
+{{MUSIC_CREDIT}}
+
+## SPOTIFY
+(gleicher Inhalt ohne Kapitel, 1800-2200 Zeichen)
+
+{{LINKS}}
+
+{{MUSIC_CREDIT}}
+
+## LINKS
+- Gast: https://
+- Podcast: https://
+
+## TAGS
+#podcast
+
+## PINNED
+(angehefteter Kommentar)
+""",
+    "en": """## NOTES
+- (open points for approval)
+
+## TITLES
+1. 
+2. 
+3. 
+
+## RECOMMENDATION
+Recommended: title 1, because …
+
+## YOUTUBE
+(2-3 sentence hook: what it is about, why listen now)
+
+{{CHAPTERS}}
+
+{{LINKS}}
+
+{{MUSIC_CREDIT}}
+
+## SPOTIFY
+(same content without chapters, 1800-2200 characters)
+
+{{LINKS}}
+
+{{MUSIC_CREDIT}}
+
+## LINKS
+- Guest: https://
+- Podcast: https://
+
+## TAGS
+#podcast
+
+## PINNED
+(pinned comment)
+""",
+}
+
 SECTIONS = ["NOTES", "TITLES", "RECOMMENDATION", "YOUTUBE", "SPOTIFY", "LINKS", "TAGS", "PINNED"]
 BOTWALL = ("instagram.com", "facebook.com", "tiktok.com", "linkedin.com")
 LABELS = {   # header/section labels by show.locale (language part: "de-CH" -> "de")
-    "de": {"episode": "FOLGE", "draft": "DISTRIBUTION COPY (ENTWURF ZUR FREIGABE)", "basis": "Basis: finaler 4K-Master",
+    "de": {"episode": "FOLGE", "draft": "DISTRIBUTION COPY (ENTWURF ZUR FREIGABE)", "basis": "Basis: finaler {res}-Master",
            "runtime": "Laufzeit", "thumb": "Thumbnail", "thumb_none": "noch nicht gewählt",
            "status": "Stand: {d}. Nichts davon wurde irgendwo veröffentlicht.", "notes": "HINWEISE / OFFENE PUNKTE",
            "linkcheck": "Link-Prüfung", "titles": "TITELVORSCHLÄGE", "chars": "Zeichen",
            "title_rule": "Alle Titel höchstens 100 Zeichen (YouTube-Limit).", "yt": "YOUTUBE-BESCHREIBUNG (komplett kopierbar)",
            "sp": "SPOTIFY-BESCHREIBUNG (komplett kopierbar, ohne Kapitel)", "sp_note": "Hinweis: Länge {n} Zeichen (Spotify-Limit 4000).",
            "chapters": "KAPITEL", "separate": "separat"},
-    "en": {"episode": "EPISODE", "draft": "DISTRIBUTION COPY (DRAFT FOR APPROVAL)", "basis": "Based on final 4K master",
+    "en": {"episode": "EPISODE", "draft": "DISTRIBUTION COPY (DRAFT FOR APPROVAL)", "basis": "Based on final {res} master",
            "runtime": "runtime", "thumb": "Thumbnail", "thumb_none": "not chosen yet",
            "status": "As of {d}. Nothing has been published anywhere.", "notes": "NOTES / OPEN POINTS",
            "linkcheck": "Link check", "titles": "TITLE OPTIONS", "chars": "chars",
@@ -48,14 +125,46 @@ def check_link(u):
     return r.stdout.strip() or "error"
 
 
+def copy_language(cfg, cp) -> str:
+    """copy.locale > show.language (normalized: de-CH -> de, English -> en)."""
+    from .common import normalize_language
+    return normalize_language(cp.get("locale") or cfg.language, "en")
+
+
+def credit_files(cfg, cp) -> list:
+    """Credit only for music actually used: the selected intro.music.file (its <name>.CREDIT.txt) + copy.music_credits."""
+    out = []
+    mf = (cfg.get("intro", default={}) or {}).get("music", {}) or {}
+    if mf.get("file"):
+        c = os.path.splitext(cfg.p(mf["file"]))[0] + ".CREDIT.txt"
+        if os.path.exists(c):
+            out.append(c)
+    for x in cp.get("music_credits") or []:
+        c = cfg.p(x)
+        if os.path.exists(c) and c not in out:
+            out.append(c)
+    return out
+
+
+def write_skeleton(cfg, cp) -> str:
+    p = cfg.p(cp.get("source") or "PROJECT/_pipeline/copy_source.md")
+    if not os.path.exists(p):
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, "w", encoding="utf8").write(SKELETON.get(copy_language(cfg, cp), SKELETON["en"]))
+    return p
+
+
 def _run(cfg: Config, cp: dict):
     src = parse(cfg.p(cp["source"]))
+    miss = [s for s in ("YOUTUBE", "SPOTIFY") if not src.get(s, "").strip()]
+    if miss:
+        raise SystemExit(f"copy source {cp['source']} has no {miss} section text yet")
     M = load_result(cfg, "master") or {}; C = load_result(cfg, "chapters") or {}
     from .chapters import hms
     chapters = "\n".join(f"({hms(c['s'])}) - {c['title']}" for c in C.get("chapters", []))
     probs, fixed = [], 0
     sw = cfg.swiss
-    loc = str(cp.get("locale") or cfg.get("show", "locale", default="de")).split("-")[0].split("_")[0].lower()
+    loc = copy_language(cfg, cp)
     T = LABELS.get(loc, LABELS["en"])
     def swiss(t):
         nonlocal fixed
@@ -69,7 +178,7 @@ def _run(cfg: Config, cp: dict):
         if len(t) > 100: probs.append(f"title > 100 chars: {t}")
     links = src.get("LINKS", "")
     # music credits (e.g. Incompetech CC BY 4.0) written by `podpipe.music_fallback download` next to the MP3
-    credits = "\n\n".join(open(f, encoding="utf8").read().strip() for f in sorted(glob.glob(cfg.p("MUSIC/*.CREDIT.txt"))))
+    credits = "\n\n".join(open(f, encoding="utf8").read().strip() for f in credit_files(cfg, cp))
     def fill(t):
         t = t.replace("{{CHAPTERS}}", chapters).replace("{{LINKS}}", links)
         if "{{MUSIC_CREDIT}}" in t:
@@ -88,8 +197,10 @@ def _run(cfg: Config, cp: dict):
     dur = spec.get("duration_s", 0)
     show = cp.get("show") or cfg.get("show", "name", default="")
     guest = cp.get("guest") or cfg.get("people", "guest", "name", default="")
+    h = spec.get("h") or cfg.resolution[1]
+    res_l = "4K" if h >= 2160 else f"{h}p"
     head = [f"{str(show).upper()} – {T['episode']} {cp.get('number', cfg.raw.get('episode', ''))} – {str(guest).upper()} – {T['draft']}",
-            f"{T['basis']} {os.path.basename(M.get('master', ''))}, {T['runtime']} {tc(dur, True)} (= {dur:.2f} s), {cfg.fps} fps",
+            f"{T['basis'].format(res=res_l)} {os.path.basename(M.get('master', ''))}, {T['runtime']} {tc(dur, True, cfg.fps)} (= {dur:.2f} s), {cfg.fps_label} fps",
             f"{T['thumb']}: {cp.get('thumbnail', T['thumb_none'])}",
             T["status"].format(d=time.strftime('%Y-%m-%d')), ""]
     bar = "=" * 62
@@ -116,8 +227,11 @@ def _run(cfg: Config, cp: dict):
 
 
 def run(cfg: Config, force=False):
-    cp = cfg.get("copy", default=None)
-    if not cp:
-        raise SystemExit("episode.yaml needs a `copy:` section (source: path to copy source file)")
-    ins = [cfg.p(cp["source"]), cfg.outp("chapters.json"), cfg.outp("master.json")] + sorted(glob.glob(cfg.p("MUSIC/*.CREDIT.txt")))
+    cp = dict(cfg.get("copy", default=None) or {})
+    cp.setdefault("source", "PROJECT/_pipeline/copy_source.md")
+    if not os.path.exists(cfg.p(cp["source"])):
+        p = write_skeleton(cfg, cp)
+        raise SystemExit(f"copy: wrote a skeleton source file {p}; fill in titles and descriptions (on-brand, see "
+                         "BRAND_BRIEF.md / SHOW.md), then run `copy` again")
+    ins = [cfg.p(cp["source"]), cfg.outp("chapters.json"), cfg.outp("master.json")] + credit_files(cfg, cp)
     run_stage(cfg, "copy", lambda: _run(cfg, cp), cp, ins, force)
