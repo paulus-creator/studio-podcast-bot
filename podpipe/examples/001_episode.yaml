@@ -1,0 +1,59 @@
+# Draft written by `podpipe init "<PodcastRoot>/001 MARA BEISPIEL"`, then checked by hand. Fictional example.
+# Only episode-specific fields live here; show name, host, language, MixPre channels, fps, fonts and brand come
+# from <PodcastRoot>/Default Project Assets/show.yaml (anything repeated here overrides the show value).
+episode: '001'
+title: 001 MARA BEISPIEL
+root: /Volumes/PODCAST_SSD/Studio Gespraeche/001 MARA BEISPIEL
+pipeline_dir: PROJECT/_pipeline
+people:
+  guest:
+    name: Mara Beispiel
+    role: Gast
+glossary:
+  names:
+  - Mara Beispiel
+  extra_prompt: ''
+  replace: {}
+sessions:
+  conversation:
+    videos:
+      guest: 01_VIDEO/YOLOBOX/guest-medium-20270115-100012.mp4
+      host: 01_VIDEO/YOLOBOX/host-medium-20270115-100012.mp4
+      wide: 01_VIDEO/YOLOBOX/wide-all-20270115-100012.mp4
+    program_audio: 01_VIDEO/YOLOBOX/20270115-100011.aac
+    mixpre: 02_AUDIO/MixPre-001.WAV
+    yolobox_timestamp: 20270115-100012
+  intro:
+    videos:
+      guest: 01_VIDEO/YOLOBOX/guest-medium-20270115-112530.mp4
+      host: 01_VIDEO/YOLOBOX/host-medium-20270115-112530.mp4
+      wide: 01_VIDEO/YOLOBOX/wide-all-20270115-112530.mp4
+    program_audio: 01_VIDEO/YOLOBOX/20270115-112530.aac
+    mixpre: 02_AUDIO/MixPre-002.WAV
+    yolobox_timestamp: 20270115-112530
+    only: host
+ignore: []
+sync:
+  win_s: 60
+  step_s: 60
+  min_ncc: 0.35
+  step_threshold_ms: 20
+transcribe:
+  model: large-v3-turbo
+  compute_type: int8
+  beam_size: 5
+  chunk_s: 600
+  merge_margin_db: 0.0
+  compare_no_prompt_max_s: 300
+analyse:
+  frame_s: 0.1
+  phrase_gap_s: 0.4
+  phrase_min_s: 2.5
+  outlier_db: 4.0
+  pause_min_s: 2.5
+  bleed_pctl: 10
+trailer:
+  picks: []                         # filled after the trailer_candidates review (decision point 1)
+  hook_words: []                    # optional episode-specific hook words for the candidate ranking
+# Later stages are opt-in: add `audio:`, `intro:`, `captions:`, `timeline:`, `master:`, `chapters:`, `copy:`,
+# `thumb_stills:` sections when the episode reaches them (see the stage docstrings). `podpipe all` skips them until then.

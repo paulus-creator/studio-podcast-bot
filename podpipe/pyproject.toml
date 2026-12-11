@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "podpipe"
+version = "0.2.0"
+description = "Scripted post-production for YoloBox + MixPre studio video podcasts (DaVinci Resolve Studio + Auphonic)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "faster-whisper>=1.2",
+  "numpy>=1.26",
+  "scipy>=1.11",
+  "soundfile>=0.12",
+  "pyyaml>=6.0",
+  "pillow>=10.0",
+  "opencv-python-headless>=4.9",
+  "requests>=2.31",
+]
+
+[project.scripts]
+podpipe = "podpipe.cli:main"
+
+[tool.setuptools]
+packages = ["podpipe", "podpipe.capkit"]
+
+[tool.setuptools.package-data]
+"podpipe.capkit" = ["fonts/*.ttf", "fonts/*.txt"]

@@ -1,0 +1,37 @@
+# <PodcastRoot>/Default Project Assets/show.yaml
+# Written once by the onboarding skill; podpipe loads it automatically for every episode folder in <PodcastRoot>.
+# Anything set here can be overridden per episode in episode.yaml (episode wins). Fictional example values.
+show:
+  name: Studio Gespräche           # show name (Whisper prompt, copy header)
+  host: Alex Muster                # host name as it should be spelled
+  language: de                     # Whisper language code (de, en, fr, ...)
+  swiss_orthography: true          # true = Swiss spelling, every «ß» becomes «ss» in transcripts, captions and copy
+  locale: de-CH                    # labels in the distribution copy (de*, else English)
+  glossary:                        # names/terms Whisper should spell right (show-wide; guests go into episode.yaml)
+    - Studio Gespräche
+    - Alex Muster
+brand:
+  accent: "#E0457B"                # thumbnails, accent lines
+  caption_color: "#F2C14E"         # KINETIK trailer captions
+fonts:                             # paths relative to this folder or absolute; empty = bundled OFL fonts
+  serif: ""                        # default: Instrument Serif Italic (lower third line 1, editorial captions)
+  sans: ""                         # default: Inter Tight (lower third line 2, captions)
+  display: ""                      # default: Anton (thumbnail headlines)
+intro:
+  logo_src: LOGO_ANIMATION.mov     # logo sting placed after the cold open; relative to this folder; empty = no logo
+audio:
+  target_lufs: -12.2               # final master loudness (LUFS-I, stereo)
+  auphonic_target_lufs: -15        # Auphonic multitrack loudness target (mono master)
+  max_true_peak: -1.0              # dBTP ceiling
+  mixpre_guest_channel: 3          # MixPre input of the guest mic
+  mixpre_host_channel: 4           # MixPre input of the host mic
+video:
+  fps: 25                          # YoloBox project frame rate
+tools:                             # empty values = macOS auto-detection
+  resolve_dir: ""                  # DaVinci Resolve Developer/Scripting folder
+  homebrew_bin: ""                 # /opt/homebrew/bin (Apple silicon) or /usr/local/bin (Intel)
+  work_dir: ~/podpipe_work         # scratch for Auphonic stems (outside the podcast drive)
+music:
+  provider: incompetech            # artlist | audiio | incompetech | manual (Mixkit / YouTube Audio Library)
+thumbnails:
+  upscaler: none                   # higgsfield | none (built-in 1280x720 is enough for YouTube)
